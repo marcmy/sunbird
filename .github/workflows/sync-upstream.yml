@@ -1,0 +1,44 @@
+name: Sync upstream
+# Manual, disabled by default. Activate only after reviewing the required
+# source/security gates and configuring the restricted upstream-sync environment.
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: sunbird-upstream-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Stage, validate, and sync upstream
+    if: >-
+      github.repository == 'marcmy/sunbird' &&
+      github.ref == 'refs/heads/main' &&
+      vars.SUNBIRD_UPSTREAM_SYNC_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: upstream-sync
+    permissions:
+      actions: write
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Sync source after exact-commit push checks
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
+          SYNC_ENABLED: ${{ vars.SUNBIRD_UPSTREAM_SYNC_ENABLED }}
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          # The trusted fork-base script runs after the checkout is changed;
+          # never execute candidate or upstream scripts with write credentials.
+          install -m 0600 .github/scripts/upstream_sync.py "$RUNNER_TEMP/upstream_sync.py"
+          python3 "$RUNNER_TEMP/upstream_sync.py"
