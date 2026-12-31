@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: EUPL-1.2
 # Test only the two changed non-native plugins from external catalog PR #10.
-# This intentionally neither changes the catalog pin nor packs/distributes plugins.
+# This verifies the check-only catalog pin and never packs/distributes plugins.
 set -euo pipefail
 repo="$(git rev-parse --show-toplevel)"
 cd "$repo"
@@ -39,6 +39,27 @@ git -C "$temp/catalog" archive "$revision" message-logger role-color-everywhere 
   | tar -xf - -C "$temp/external"
 git -C "$temp/external" apply --check "$repo/scripts/message-logger-retention.patch"
 git -C "$temp/external" apply "$repo/scripts/message-logger-retention.patch"
+# Build only the patch-only Nix derivation used as the external tests' input.
+# Compare its result with the independently hashed Git archive and exact patch.
+nix eval --no-update-lock-file --raw .#checks.x86_64-linux.external-catalog-patched-source.drvPath
+printf '\n'
+patched_source="$(nix build --no-update-lock-file --no-link --print-out-paths \
+  .#checks.x86_64-linux.external-catalog-patched-source)"
+test -d "$patched_source"
+diff -r "$temp/external/message-logger" "$patched_source/message-logger"
+diff -r "$temp/external/role-color-everywhere" "$patched_source/role-color-everywhere"
+printf '%s\n' "Nix check-only patched source is byte-identical to the independent Git archive verification."
+
+# A non-writing override of the prior catalog must be blocked by the
+# reviewed-input guard rather than silently compiling a different catalog.
+if nix eval --no-write-lock-file --override-input plugins \
+  github:sunbird-tools/plugins/0d8cad249a7948523b84892d1156cf236e13f3eb \
+  --raw .#checks.x86_64-linux.external-catalog-patched-source.drvPath \
+  >"$temp/override.log" 2>&1; then
+  echo "Unexpected acceptance of a different external catalog input" >&2
+  exit 1
+fi
+grep -F "External catalog input does not match the reviewed locked revision and hash" "$temp/override.log"
 git archive HEAD Cargo.toml Cargo.lock crates plugins wit \
   | tar -xf - -C "$temp/host"
 
