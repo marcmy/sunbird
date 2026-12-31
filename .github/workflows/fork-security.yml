@@ -1,5 +1,6 @@
 name: Fork security
 on:
+  workflow_dispatch:
   push:
     branches:
       - main
@@ -25,7 +26,7 @@ jobs:
       - name: Verify exact checked-out commit
         run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
-      - uses: actions/setup-node@ccf151e3ba8038c300f83b40c8fd1e94f9c5ce3d # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '26'
           package-manager-cache: false

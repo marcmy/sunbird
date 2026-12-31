@@ -1,5 +1,6 @@
 name: Fork source CI
 on:
+  workflow_dispatch:
   push:
     branches:
       - main
