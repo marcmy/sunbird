@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: EUPL-1.2
 """Stage a clean upstream merge for source-only CI; never overwrite a reviewed PR."""
+import copy
 import json
 import os
 import re
 import subprocess
 import sys
 import time
+import tomllib
 
 REPO = "marcmy/sunbird"
 BASE_REF = "refs/heads/main"
@@ -286,6 +288,155 @@ def is_review_path(path):
             or components[-1].startswith(("test_", "test-", "validate_", "validate-"))
             or any(term in lowered for term in REVIEW_TERMS))
 
+
+# The only exception to manifest/lock review is a canonical, forward-only
+# workspace SemVer bump. Both the upstream change and the merged result must
+# be exactly the same version substitution, not a dependency refresh.
+VERSION_FILES = frozenset(("Cargo.toml", "Cargo.lock", "plugins/Cargo.lock"))
+SDK_PACKAGES = frozenset(("sunbird-sdk", "sunbird-sdk-macros"))
+SEMVER = re.compile(r"(?:0|[1-9][0-9]{0,5})\.(?:0|[1-9][0-9]{0,5})\.(?:0|[1-9][0-9]{0,5})")
+MAX_TOML_BYTES = 2 * 1024 * 1024
+
+def regular_toml(revision, path):
+    # Inspect Git objects, not the checked-out working tree. Reject symlinks,
+    # executable files, gitlinks, missing files and unexpected object modes.
+    raw = git_output("ls-tree", "-z", revision, "--", path, text=False)
+    entry = re.fullmatch(rb"100644 blob ([0-9a-f]{40}|[0-9a-f]{64})\t"
+                         + re.escape(path.encode("utf-8")) + b"\0", raw)
+    if not entry:
+        raise ValueError(f"Not an ordinary tracked TOML file: {path}")
+    oid = entry[1].decode("ascii")
+    if int(git("cat-file", "-s", oid)) > MAX_TOML_BYTES:
+        raise ValueError("Unexpectedly large TOML file.")
+    blob = git_output("cat-file", "blob", oid, text=False)
+    return blob, tomllib.loads(blob.decode("utf-8"))
+
+def workspace_members(revision, manifest):
+    paths = manifest["workspace"]["members"]
+    if not isinstance(paths, list) or not 0 < len(paths) <= 128:
+        raise ValueError("Expected explicit workspace member paths.")
+    names = {}
+    for path in paths:
+        if not isinstance(path, str) or not re.fullmatch(r"crates/[a-z0-9][a-z0-9_-]*", path):
+            raise ValueError("Unexpected workspace member path or wildcard.")
+        _, member = regular_toml(revision, path + "/Cargo.toml")
+        package = member["package"]
+        name = package["name"]
+        if (not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", name)
+                or not isinstance(package["version"], dict)
+                or set(package["version"]) != {"workspace"}
+                or package["version"]["workspace"] is not True
+                or name in names):
+            raise ValueError("Expected distinct version-inheriting workspace packages.")
+        names[name] = path
+    if names.get("sunbird-sdk") != "crates/sdk" or names.get("sunbird-sdk-macros") != "crates/sdk-macros":
+        raise ValueError("Unexpected SDK workspace layout.")
+    # The plugin workspace uses only these two known local SDK packages from
+    # the app workspace. Independent plugin versions are untouched.
+    _, plugins = regular_toml(revision, "plugins/Cargo.toml")
+    if plugins["workspace"]["dependencies"]["sunbird-sdk"] != {"path": "../crates/sdk"}:
+        raise ValueError("Unexpected plugin SDK dependency.")
+    _, sdk = regular_toml(revision, "crates/sdk/Cargo.toml")
+    if sdk["dependencies"]["sunbird-sdk-macros"] != {"path": "../sdk-macros"}:
+        raise ValueError("Unexpected SDK macros dependency.")
+    return names
+
+def version_line(version):
+    return f'version = "{version}"\n'.encode("ascii")
+
+def manifest_version_only(before, after, old, new):
+    before_blob, before_doc = before
+    after_blob, after_doc = after
+    expected_doc = copy.deepcopy(before_doc)
+    expected_doc["workspace"]["package"]["version"] = new
+    if expected_doc != after_doc:
+        return False
+    # Byte identity outside the single canonical version line is a second,
+    # independent check. Parsed TOML equality alone must not allow hidden edits
+    # or alternative representations.
+    inside = False
+    matches = 0
+    lines = before_blob.splitlines(keepends=True)
+    for i, line in enumerate(lines):
+        if line.startswith(b"["):
+            inside = line == b"[workspace.package]\n"
+        if inside and line == version_line(old):
+            lines[i] = version_line(new)
+            matches += 1
+    return matches == 1 and b"".join(lines) == after_blob
+
+def lock_version_only(before, after, names, old, new, plugin_lock):
+    before_blob, before_doc = before
+    after_blob, after_doc = after
+    packages = before_doc["package"]
+    if before_doc["version"] != 4 or not isinstance(packages, list):
+        return False
+    expected_doc = copy.deepcopy(before_doc)
+    chunks = re.split(rb"(?m)^\[\[package\]\]\n", before_blob)
+    if len(chunks) != len(packages) + 1:
+        return False
+    # A lock's source-less packages are local path/workspace crates. Require
+    # the complete set on the root lock; the plugin lock may also contain
+    # independent plugin crates, which must not acquire the workspace version.
+    local_names = set()
+    targets = SDK_PACKAGES if plugin_lock else set(names)
+    changed = set()
+    for i, package in enumerate(packages):
+        name = package["name"]
+        if not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", name):
+            return False
+        if "source" in package:
+            continue
+        if name in local_names:
+            return False
+        local_names.add(name)
+        if name not in targets:
+            continue
+        if package["version"] != old:
+            return False
+        chunk = chunks[i + 1]
+        # Keep the generated lock format and all other record bytes intact.
+        if (chunk.count(f'name = "{name}"\n'.encode("ascii")) != 1
+                or len(re.findall(rb"(?m)^" + re.escape(version_line(old)), chunk)) != 1):
+            return False
+        chunks[i + 1] = re.sub(rb"(?m)^" + re.escape(version_line(old)),
+                               lambda _: version_line(new), chunk)
+        expected_doc["package"][i]["version"] = new
+        changed.add(name)
+    if changed != targets:
+        return False
+    if plugin_lock:
+        if local_names.intersection(names) != SDK_PACKAGES:
+            return False
+    elif local_names != set(names):
+        return False
+    expected_blob = b"[[package]]\n".join(chunks)
+    return expected_doc == after_doc and expected_blob == after_blob
+
+def pure_version_transition(before, after):
+    # Any parsing, topology, layout, type, mode or exact-byte uncertainty
+    # leaves the original review requirement in place.
+    try:
+        manifests = regular_toml(before, "Cargo.toml"), regular_toml(after, "Cargo.toml")
+        old, new = (doc["workspace"]["package"]["version"] for _, doc in manifests)
+        if (not isinstance(old, str) or not isinstance(new, str)
+                or not SEMVER.fullmatch(old) or not SEMVER.fullmatch(new)
+                or tuple(map(int, old.split("."))) >= tuple(map(int, new.split(".")))):
+            return None
+        if not manifest_version_only(*manifests, old, new):
+            return None
+        names = workspace_members(before, manifests[0][1])
+        if workspace_members(after, manifests[1][1]) != names:
+            return None
+        for path in ("Cargo.lock", "plugins/Cargo.lock"):
+            if not lock_version_only(regular_toml(before, path), regular_toml(after, path),
+                                     names, old, new, path == "plugins/Cargo.lock"):
+                return None
+        return old, new
+    except (subprocess.CalledProcessError, ValueError, KeyError, TypeError, AttributeError,
+            RecursionError, OverflowError):
+        return None
+
 def review_paths(base, source, candidate):
     # Inspect both upstream's changed paths and the proposed merged tree.
     # Multiple merge bases and rename/delete paths are treated conservatively.
@@ -295,7 +446,15 @@ def review_paths(base, source, candidate):
     changed = set(changed_paths(base, candidate))
     for ancestor in common:
         changed.update(changed_paths(ancestor, source))
-    return sorted(path for path in changed if is_review_path(path))
+    sensitive = {path for path in changed if is_review_path(path)}
+    # Multiple merge bases and other sensitive changes retain review. An
+    # independently bumped fork (or a tampered merged version) cannot match
+    # the exact old/new transition in both trees.
+    if sensitive == VERSION_FILES and len(common) == 1:
+        upstream_version = pure_version_transition(common[0], source)
+        if upstream_version is not None and pure_version_transition(base, candidate) == upstream_version:
+            sensitive.difference_update(VERSION_FILES)
+    return sorted(sensitive)
 
 def publish(candidate, base, ref):
     if remote_tip(ref) != base:

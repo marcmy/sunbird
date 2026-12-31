@@ -457,5 +457,237 @@ class GitTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             sync.publish(candidate, self.base, "refs/heads/main")
 
+
+    VERSION_FILES = ("Cargo.toml", "Cargo.lock", "plugins/Cargo.lock")
+
+    def version_fixture(self, inherited="true"):
+        self.git("reset", "--hard", self.root)
+        self.write("Cargo.toml", """[workspace]
+members = ["crates/sdk", "crates/sdk-macros"]
+
+[workspace.package]
+edition = "2024"
+version = "0.9.0"
+
+[workspace.dependencies]
+external = "1"
+# independent fork-specific setting
+other = "1"
+""")
+        for directory, name in (("sdk", "sunbird-sdk"), ("sdk-macros", "sunbird-sdk-macros")):
+            self.write(f"crates/{directory}/Cargo.toml",
+                       f'[package]\nname = "{name}"\nversion.workspace = {inherited}\n')
+        self.write("plugins/Cargo.toml", '[workspace]\n[workspace.dependencies]\nsunbird-sdk = { path = "../crates/sdk" }\n')
+        self.write("crates/sdk/Cargo.toml", Path("crates/sdk/Cargo.toml").read_text()
+                   + '\n[dependencies]\nsunbird-sdk-macros = { path = "../sdk-macros" }\n')
+        registry = '''[[package]]
+name = "other"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+'''
+        sdk = ''.join(f'[[package]]\nname = "{name}"\nversion = "0.9.0"\n\n'
+                      for name in ("sunbird-sdk", "sunbird-sdk-macros"))
+        self.write("Cargo.lock", "version = 4\n\n" + registry + sdk)
+        self.write("plugins/Cargo.lock", "version = 4\n\n" + registry + sdk
+                   + '[[package]]\nname = "sample"\nversion = "0.9.0"\n')
+        self.git("add", ".")
+        self.git("commit", "-qm", "version common ancestor")
+        ancestor = self.git("rev-parse", "HEAD")
+        self.git("branch", "version-upstream")
+        # Preserve a distinct fork source edit in the final merge.
+        self.write("fork-source", "fork custom feature")
+        self.git("add", ".")
+        self.git("commit", "-qm", "fork customization")
+        base = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "version-upstream")
+        return ancestor, base
+
+    def bump_workspace_versions(self, old="0.9.0", new="0.9.1"):
+        for path in self.VERSION_FILES:
+            text = Path(path).read_text()
+            if path == "Cargo.toml":
+                text = text.replace(f'version = "{old}"', f'version = "{new}"')
+            else:
+                for name in ("sunbird-sdk", "sunbird-sdk-macros"):
+                    text = text.replace(f'name = "{name}"\nversion = "{old}"',
+                                        f'name = "{name}"\nversion = "{new}"')
+            self.write(path, text)
+
+    def version_candidate(self, base):
+        self.git("add", ".")
+        self.git("commit", "-qm", "upstream version")
+        source = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "main")
+        candidate, conflicts = sync.prepare_merge(base, source)
+        self.assertEqual(conflicts, [])
+        self.assertIsNotNone(candidate)
+        return source, candidate
+
+    def test_pure_upstream_version_change_needs_no_review(self):
+        _, base = self.version_fixture()
+        self.bump_workspace_versions()
+        self.write("plugins/sample/src/display.rs", "ordinary upstream UI")
+        source, candidate = self.version_candidate(base)
+        self.assertEqual(Path("fork-source").read_text(), "fork custom feature")
+        self.assertIn('name = "other"\nversion = "0.9.0"',
+                      Path("Cargo.lock").read_text())
+        self.assertIn('name = "sample"\nversion = "0.9.0"',
+                      Path("plugins/Cargo.lock").read_text())
+        self.assertEqual(sync.review_paths(base, source, candidate), [])
+
+    def test_pure_version_change_preserves_independent_fork_manifest_edits(self):
+        _, base = self.version_fixture()
+        self.git("checkout", "-q", "main")
+        self.write("Cargo.toml", Path("Cargo.toml").read_text() + "\n# fork-only comment\n")
+        self.git("commit", "-qam", "fork manifest customization")
+        base = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "version-upstream")
+        self.bump_workspace_versions()
+        source, candidate = self.version_candidate(base)
+        self.assertIn("# fork-only comment", Path("Cargo.toml").read_text())
+        self.assertEqual(sync.review_paths(base, source, candidate), [])
+
+    def test_mixed_version_and_dependency_changes_need_review(self):
+        _, base = self.version_fixture()
+        self.bump_workspace_versions()
+        self.write("Cargo.toml", Path("Cargo.toml").read_text().replace('external = "1"', 'external = "2"'))
+        source, candidate = self.version_candidate(base)
+        self.assertEqual(set(sync.review_paths(base, source, candidate)), set(self.VERSION_FILES))
+
+    def test_mixed_version_and_lock_changes_need_review(self):
+        _, base = self.version_fixture()
+        self.bump_workspace_versions()
+        self.write("Cargo.lock", Path("Cargo.lock").read_text().replace(
+            'name = "other"\nversion = "0.9.0"', 'name = "other"\nversion = "0.9.1"'))
+        source, candidate = self.version_candidate(base)
+        self.assertEqual(set(sync.review_paths(base, source, candidate)), set(self.VERSION_FILES))
+
+    def test_invalid_toml_version_needs_review(self):
+        _, base = self.version_fixture()
+        self.bump_workspace_versions()
+        self.write("Cargo.toml", Path("Cargo.toml").read_text().replace(
+            'version = "0.9.1"', 'version = "0.9.1"\nversion = "0.9.1"'))
+        source, candidate = self.version_candidate(base)
+        self.assertEqual(set(sync.review_paths(base, source, candidate)), set(self.VERSION_FILES))
+
+    def test_missing_version_lock_change_needs_review(self):
+        _, base = self.version_fixture()
+        old_lock = Path("plugins/Cargo.lock").read_text()
+        self.bump_workspace_versions()
+        self.write("plugins/Cargo.lock", old_lock)
+        source, candidate = self.version_candidate(base)
+        self.assertEqual(set(sync.review_paths(base, source, candidate)), {"Cargo.toml", "Cargo.lock"})
+
+    def test_version_only_change_does_not_exempt_other_sensitive_paths(self):
+        _, base = self.version_fixture()
+        self.bump_workspace_versions()
+        self.write("crates/hook/src/lib.rs", "sensitive source")
+        self.write("crates/sdk/Cargo.toml", Path("crates/sdk/Cargo.toml").read_text()
+                   + '\n[build-dependencies]\nhelper = "1"\n')
+        source, candidate = self.version_candidate(base)
+        paths = sync.review_paths(base, source, candidate)
+        self.assertIn("crates/hook/src/lib.rs", paths)
+        self.assertIn("crates/sdk/Cargo.toml", paths)
+
+    def test_fork_version_divergence_conflicts_are_not_resolved(self):
+        _, base = self.version_fixture()
+        self.git("checkout", "-q", "main")
+        self.bump_workspace_versions(new="0.9.2")
+        self.git("commit", "-qam", "fork divergence")
+        base = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "version-upstream")
+        self.bump_workspace_versions()
+        self.git("commit", "-qam", "upstream version")
+        source = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "main")
+        candidate, conflicts = sync.prepare_merge(base, source)
+        self.assertIsNone(candidate)
+        self.assertIn("Cargo.toml", conflicts)
+
+    def test_invalid_version_advance_needs_review(self):
+        _, base = self.version_fixture()
+        self.bump_workspace_versions(new="0.8.0")
+        source, candidate = self.version_candidate(base)
+        self.assertEqual(set(sync.review_paths(base, source, candidate)), set(self.VERSION_FILES))
+
+    def test_version_file_mode_change_needs_review(self):
+        _, base = self.version_fixture()
+        self.bump_workspace_versions()
+        Path("Cargo.toml").chmod(0o755)
+        source, candidate = self.version_candidate(base)
+        self.assertEqual(set(sync.review_paths(base, source, candidate)), set(self.VERSION_FILES))
+
+    def test_merged_tree_version_tampering_needs_review(self):
+        _, base = self.version_fixture()
+        self.bump_workspace_versions()
+        source, candidate = self.version_candidate(base)
+        self.write("Cargo.toml", Path("Cargo.toml").read_text() + "\n[patch.crates-io]\nother = { path = 'local' }\n")
+        self.git("add", "Cargo.toml")
+        tree = self.git("write-tree")
+        tampered = self.git("commit-tree", tree, "-p", base, "-p", source, "-m", "tampered")
+        self.assertEqual(set(sync.review_paths(base, source, tampered)), set(self.VERSION_FILES))
+
+
+    def test_version_sync_promotes_exact_tested_merge_without_pr(self):
+        _, base = self.version_fixture()
+        self.bump_workspace_versions()
+        source, candidate = self.version_candidate(base)
+        remote = Path(self.tmp.name) / "version-stage.git"
+        self.git("init", "--bare", "-q", str(remote))
+        self.git("remote", "add", "origin", str(remote))
+        self.git("push", "-q", "origin", f"{base}:refs/heads/main")
+        with (patch.object(sync, "wait_for_validation") as wait,
+              patch.object(sync, "gh", return_value="") as gh):
+            sync.route_candidate(base, source, candidate, [], dict(os.environ))
+        staged = f"sync/validated/{base}-{source}"
+        wait.assert_called_once_with(staged, candidate)
+        self.assertEqual(sync.remote_tip("refs/heads/main"), candidate)
+        self.assertEqual(sync.remote_tip("refs/heads/" + staged), candidate)
+        self.assertEqual(len(gh.call_args_list), len(sync.VALIDATION))
+        self.assertTrue(all(call.args[:2] == ("workflow", "run") for call in gh.call_args_list))
+
+    def test_version_looks_pure_but_non_boolean_inheritance_needs_review(self):
+        _, base = self.version_fixture(inherited="1")
+        self.bump_workspace_versions()
+        source, candidate = self.version_candidate(base)
+        self.assertEqual(set(sync.review_paths(base, source, candidate)), set(self.VERSION_FILES))
+
+    def test_altered_but_valid_toml_representation_needs_review(self):
+        _, base = self.version_fixture()
+        self.bump_workspace_versions()
+        self.write("Cargo.toml", Path("Cargo.toml").read_text().replace(
+            'version = "0.9.1"', 'version = "0.9.1" # extra edit'))
+        source, candidate = self.version_candidate(base)
+        self.assertEqual(set(sync.review_paths(base, source, candidate)), set(self.VERSION_FILES))
+
+    def test_partial_plugin_sdk_lock_bump_needs_review(self):
+        _, base = self.version_fixture()
+        self.bump_workspace_versions()
+        self.write("plugins/Cargo.lock", Path("plugins/Cargo.lock").read_text().replace(
+            'name = "sunbird-sdk-macros"\nversion = "0.9.1"',
+            'name = "sunbird-sdk-macros"\nversion = "0.9.0"'))
+        source, candidate = self.version_candidate(base)
+        self.assertEqual(set(sync.review_paths(base, source, candidate)), set(self.VERSION_FILES))
+
+    def test_independent_plugin_version_is_not_workspace_version(self):
+        _, base = self.version_fixture()
+        self.bump_workspace_versions()
+        self.write("plugins/Cargo.lock", Path("plugins/Cargo.lock").read_text().replace(
+            'name = "sample"\nversion = "0.9.0"', 'name = "sample"\nversion = "0.9.1"'))
+        source, candidate = self.version_candidate(base)
+        self.assertEqual(set(sync.review_paths(base, source, candidate)), set(self.VERSION_FILES))
+
+    def test_fork_already_bumped_version_still_requires_review(self):
+        _, base = self.version_fixture()
+        self.git("checkout", "-q", "main")
+        self.bump_workspace_versions()
+        self.git("commit", "-qam", "fork independently advances")
+        base = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "version-upstream")
+        self.bump_workspace_versions()
+        source, candidate = self.version_candidate(base)
+        self.assertEqual(set(sync.review_paths(base, source, candidate)), set(self.VERSION_FILES))
+
 if __name__ == "__main__":
     unittest.main()
