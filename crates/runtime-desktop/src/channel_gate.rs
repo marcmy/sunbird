@@ -42,7 +42,7 @@ use crate::{
 /// In Sunbird's home, the last prerelease pin a start asked to download.
 /// Apart from `discord_prompt`'s record, so a stable offer never hides it.
 const PROMPTED: &str = "discord-prerelease.prompted";
-const INSTALL_DISCORD: &str = "curl -fsSL https://assets.sunbird.tools/plugins/install-discord.sh \
+const INSTALL_DISCORD: &str = "curl -fsSL https://marcmy.github.io/sunbird/plugins/install-discord.sh \
                                | sh -s -- --channel prerelease";
 /// Discord's warning yellow.
 const WARNING: u32 = 0xFFF0_B232;

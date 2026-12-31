@@ -117,15 +117,20 @@ static REGISTRY: Registry = Registry([
 
 #[derive(Deserialize)]
 struct Author {
-   username: String,
+   #[serde(rename = "username")]
+   _username: String,
 }
 
 #[derive(Deserialize)]
 struct Message {
    id:         String,
-   channel_id: String,
-   content:    String,
-   author:     Author,
+   // Preserve fixture validation and stored payload shape without exposing it in logs.
+   #[serde(rename = "channel_id")]
+   _channel_id: String,
+   #[serde(rename = "content")]
+   _content:    String,
+   #[serde(rename = "author")]
+   _author:     Author,
 }
 
 #[derive(Deserialize)]
@@ -166,10 +171,7 @@ extern "C" fn message_create(
    let Some(message) = (unsafe { payload::<Message>(event) }) else {
       return bad_payload();
    };
-   println!(
-      "[stand-in] #{} <{}> {}",
-      message.channel_id, message.author.username, message.content
-   );
+   println!("[stand-in] message created");
    // SAFETY: dispatch passes the locked store.
    unsafe { &mut *store }.messages.push(message);
    ok()
@@ -191,7 +193,7 @@ extern "C" fn message_update(
       .iter_mut()
       .find(|message| message.id == update.id)
    {
-      println!("[stand-in] edited {}: {}", update.id, update.content);
+      println!("[stand-in] message edited");
       *message = update;
    }
    ok()
@@ -210,7 +212,7 @@ extern "C" fn message_delete(
    unsafe { &mut *store }
       .messages
       .retain(|message| message.id != deleted.id);
-   println!("[stand-in] deleted {}", deleted.id);
+   println!("[stand-in] message deleted");
    ok()
 }
 
@@ -345,4 +347,41 @@ pub unsafe extern "C" fn stand_in_gateway_receive(frame: *const u8, len: usize) 
    let result = (entry.handler)(&raw mut *store, &raw const event, std::ptr::null_mut());
    drop(store);
    result.is(OK)
+}
+
+#[cfg(test)]
+mod privacy_tests {
+   use super::*;
+
+   #[test]
+   fn synthetic_messages_keep_create_update_delete_semantics() {
+      let mut store = Store { messages: Vec::new(), other: false };
+      let dispatch = |store: &mut Store, name: &'static str, data: &str, handler: Handler| {
+         let event = Event {
+            name: Str::new(name),
+            data: Str::borrowed(data),
+            rest: [0; REST_WORDS],
+         };
+         handler(store, &event, std::ptr::null_mut()).is(OK)
+      };
+      assert!(dispatch(
+         &mut store, "MESSAGE_CREATE",
+         r#"{"id":"1","channel_id":"fixture-channel","content":"fixture-original","author":{"username":"fixture-author"}}"#,
+         message_create,
+      ));
+      assert_eq!(store.messages.len(), 1);
+      assert_eq!(store.messages[0]._channel_id, "fixture-channel");
+      assert_eq!(store.messages[0]._author._username, "fixture-author");
+      assert_eq!(store.messages[0]._content, "fixture-original");
+      assert!(dispatch(
+         &mut store, "MESSAGE_UPDATE",
+         r#"{"id":"1","channel_id":"fixture-channel","content":"fixture-edited","author":{"username":"fixture-author"}}"#,
+         message_update,
+      ));
+      assert_eq!(store.messages[0]._content, "fixture-edited");
+      assert!(!dispatch(&mut store, "MESSAGE_UPDATE", r#"{"id":"1"}"#, message_update));
+      assert_eq!(store.messages[0]._content, "fixture-edited");
+      assert!(dispatch(&mut store, "MESSAGE_DELETE", r#"{"id":"1"}"#, message_delete));
+      assert!(store.messages.is_empty());
+   }
 }

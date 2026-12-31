@@ -67,6 +67,7 @@ use crate::wasm::{
    Shared,
    host,
    lock,
+   profiling::{Phase, Profile},
 };
 
 /// How long a blocking hook waits for the executor to finish a step on its
@@ -150,6 +151,11 @@ impl Session {
 
    pub(crate) fn start(&self, live: Live) {
       *lock(&self.live) = Some(live);
+   }
+
+   /// Explicit diagnostics must never wait for a running callback.
+   pub(super) fn profile_snapshot(&self) -> Option<Profile> {
+      self.live.try_lock().ok()?.as_ref()?.store.data().profile.as_deref().cloned()
    }
 
    /// Drops the store, which drops every resource and so every registration.
@@ -275,8 +281,16 @@ impl Session {
       );
       host.clock.leave();
       let took = started.elapsed();
+      let cpu = if store.data().profile.is_some() || took > BLOCKING_SLOW {
+         thread_cpu()
+      } else {
+         None
+      };
+      if let Some(profile) = store.data_mut().profile.as_deref_mut() {
+         profile.record(Phase::Blocking, took, cpu);
+      }
       if took > BLOCKING_SLOW {
-         let cpu = thread_cpu().map_or_else(
+         let cpu = cpu.map_or_else(
             || "unavailable".to_owned(),
             |now| format!("{:?}", now.saturating_sub(store.data().cpu_at)),
          );
@@ -403,15 +417,21 @@ impl Session {
          }
       }
       arm(store, ASYNC_BUDGET.saturating_sub(store.data().burst));
-      let waker = Waker::from(Arc::new(Wakes(Arc::downgrade(self))));
+      let wakes = Arc::new(Wakes::new(Arc::downgrade(self)));
+      let waker = Waker::from(Arc::clone(&wakes));
       clock.enter();
+      let profile_started = store.data().profile.as_ref().map(|_| Instant::now());
       let polled = {
-         let mut driven = pin!(store.run_concurrent(async |_| std::future::pending::<()>().await));
-         driven.as_mut().poll(&mut Context::from_waker(&waker))
+         let driven = pin!(store.run_concurrent(async |_| std::future::pending::<()>().await));
+         poll_step(driven, &waker, &wakes)
       };
       clock.leave();
       let guest = store.data_mut();
-      guest.burst += thread_cpu().unwrap_or_default().saturating_sub(guest.cpu_at);
+      let cpu = thread_cpu();
+      guest.burst += cpu.unwrap_or_default().saturating_sub(guest.cpu_at);
+      if let (Some(started), Some(profile)) = (profile_started, guest.profile.as_deref_mut()) {
+         profile.record(Phase::Async, started.elapsed(), cpu);
+      }
       match polled {
          Poll::Ready(Err(err)) => Some(err),
          Poll::Ready(Ok(())) | Poll::Pending => {
@@ -445,6 +465,9 @@ fn ticks(budget: Duration) -> u64 {
 /// waiting on Discord's startup, isn't running.
 pub(crate) fn store(engine: &Engine, guest: Guest) -> Store<Guest> {
    let mut store = Store::new(engine, guest);
+   if store.data().profile.is_some() {
+      store.limiter(|guest| guest.profile.as_deref_mut().expect("profile lives as long as store"));
+   }
    store.epoch_deadline_callback(|state| {
       let guest = state.data();
       let left = thread_cpu()
@@ -460,9 +483,19 @@ pub(crate) fn store(engine: &Engine, guest: Guest) -> Store<Guest> {
 /// Lets the guest in `store` use `allowed` CPU time on this thread from now.
 pub(crate) fn arm(store: &mut Store<Guest>, allowed: Duration) {
    let guest = store.data_mut();
-   guest.cpu_at = thread_cpu().unwrap_or_default();
+   let cpu = thread_cpu();
+   guest.cpu_at = cpu.unwrap_or_default();
+   if let Some(profile) = guest.profile.as_deref_mut() {
+      profile.begin_cpu(cpu);
+   }
    guest.allowed = allowed;
    store.set_epoch_deadline(ticks(allowed).max(1));
+}
+
+pub(super) fn record_profile(store: &mut Store<Guest>, phase: Phase, wall: Duration) {
+   if let Some(profile) = store.data_mut().profile.as_deref_mut() {
+      profile.record(phase, wall, thread_cpu());
+   }
 }
 
 /// CPU time the calling thread has used.
@@ -606,8 +639,45 @@ impl Wake for Caller {
    }
 }
 
+/// Polls a store event loop, giving its own cooperative yield one chance to
+/// resume before returning ownership of the store to the shared executor.
+/// Wasmtime 52 queues host-initiated calls at low priority and yields just
+/// before running them. Dropping the event-loop future at that yield puts
+/// the call back on the queue, so the next step would yield again forever.
+/// Retain the same future for one immediate repoll only when it woke itself.
+/// Both polls use the caller's existing (unchanged) CPU and epoch budget.
+/// The bound lets other sessions and timers run even for repeated yields.
+fn poll_step<F: Future>(
+   mut future: std::pin::Pin<&mut F>,
+   waker: &Waker,
+   wakes: &Wakes,
+) -> Poll<F::Output> {
+   let mut cx = Context::from_waker(waker);
+   wakes.self_woke.store(false, Ordering::Relaxed);
+   let polled = future.as_mut().poll(&mut cx);
+   if polled.is_pending() && wakes.self_woke.load(Ordering::Relaxed) {
+      future.poll(&mut cx)
+   } else {
+      polled
+   }
+}
+
 /// Schedules its session on the executor when a task can progress.
-struct Wakes(Weak<Session>);
+struct Wakes {
+   session: Weak<Session>,
+   owner: thread::ThreadId,
+   self_woke: AtomicBool,
+}
+
+impl Wakes {
+   fn new(session: Weak<Session>) -> Self {
+      Self {
+         session,
+         owner: thread::current().id(),
+         self_woke: AtomicBool::new(false),
+      }
+   }
+}
 
 impl Wake for Wakes {
    fn wake(self: Arc<Self>) {
@@ -615,7 +685,10 @@ impl Wake for Wakes {
    }
 
    fn wake_by_ref(self: &Arc<Self>) {
-      if let Some(session) = self.0.upgrade() {
+      if thread::current().id() == self.owner {
+         self.self_woke.store(true, Ordering::Relaxed);
+      }
+      if let Some(session) = self.session.upgrade() {
          session.schedule();
       }
    }
@@ -1011,4 +1084,107 @@ fn a_busy_response_pool_queues_work_but_leaves_io_free() {
       done.recv_timeout(Duration::from_secs(5)).unwrap(),
       "response"
    );
+}
+
+#[cfg(test)]
+mod executor_poll_tests {
+   use super::*;
+
+   #[test]
+   fn a_self_waking_future_resumes_once_but_not_forever() {
+      let wakes = Arc::new(Wakes::new(Weak::new()));
+      let waker = Waker::from(Arc::clone(&wakes));
+      let mut polls = 0;
+      let future = std::future::poll_fn(|cx| {
+         polls += 1;
+         cx.waker().wake_by_ref();
+         Poll::<()>::Pending
+      });
+      assert!(poll_step(pin!(future), &waker, &wakes).is_pending());
+      assert_eq!(polls, 2);
+   }
+
+   #[test]
+   fn parked_or_external_wake_waits_for_the_shared_executor() {
+      let wakes = Arc::new(Wakes::new(Weak::new()));
+      let waker = Waker::from(Arc::clone(&wakes));
+      for external in [false, true] {
+         let mut polls = 0;
+         let future = std::future::poll_fn(|cx| {
+            polls += 1;
+            if external {
+               let waker = cx.waker().clone();
+               thread::spawn(move || waker.wake()).join().unwrap();
+            }
+            Poll::<()>::Pending
+         });
+         assert!(poll_step(pin!(future), &waker, &wakes).is_pending());
+         assert_eq!(polls, 1);
+      }
+   }
+
+   #[test]
+   fn host_initiated_component_call_progresses_across_cooperative_yield() {
+      use wasm_encoder::{
+         CodeSection, ComponentBuilder, ComponentExportKind, ComponentValType,
+         ExportKind, ExportSection, Function, FunctionSection, Instruction, Module, TypeSection,
+      };
+      let mut module = Module::new();
+      let mut types = TypeSection::new();
+      types.ty().function([], []);
+      module.section(&types);
+      let mut functions = FunctionSection::new();
+      functions.function(0);
+      module.section(&functions);
+      let mut exports = ExportSection::new();
+      exports.export("run", ExportKind::Func, 0);
+      module.section(&exports);
+      let mut fn_body = Function::new([]);
+      fn_body.instruction(&Instruction::End);
+      let mut code = CodeSection::new();
+      code.function(&fn_body);
+      module.section(&code);
+
+      let mut builder = ComponentBuilder::default();
+      let module = builder.core_module(None, &module);
+      let instance = builder.core_instantiate(None, module, []);
+      let core_func = builder.core_alias_export(None, instance, "run", ExportKind::Func);
+      let (ty, mut encode) = builder.type_function(None);
+      encode.params(std::iter::empty::<(&str, ComponentValType)>()).result(None);
+      let run = builder.lift_func(None, core_func, ty, []);
+      builder.export("run", ComponentExportKind::Func, run, None);
+
+      let mut config = wasmtime::Config::new();
+      config.wasm_component_model_async(true)
+         .concurrency_support(true)
+         .epoch_interruption(true);
+      let engine = Engine::new(&config).unwrap();
+      let component = wasmtime::component::Component::new(&engine, builder.finish()).unwrap();
+      let mut store = Store::new(&engine, ());
+      store.set_epoch_deadline(1);
+      let linker = wasmtime::component::Linker::new(&engine);
+      let instance = futures::executor::block_on(linker.instantiate_async(&mut store, &component))
+         .unwrap();
+      let call = instance.get_typed_func::<(), ()>(&mut store, "run").unwrap();
+      let complete = Arc::new(AtomicBool::new(false));
+      let done = Arc::clone(&complete);
+      store.spawn(async move |accessor: &Accessor<()>| {
+         call.call_concurrent(accessor, ()).await?;
+         done.store(true, Ordering::Release);
+         Ok(())
+      }).unwrap();
+
+      // Exactly the scheduling pattern used by Session::drive; independent
+      // of the real client or plugin data and bounded to four executor steps.
+      for _ in 0..4 {
+         let wakes = Arc::new(Wakes::new(Weak::new()));
+         let waker = Waker::from(Arc::clone(&wakes));
+         let driven = pin!(store.run_concurrent(async |_| std::future::pending::<()>().await));
+         assert!(poll_step(driven, &waker, &wakes).is_pending());
+         if complete.load(Ordering::Acquire) {
+            break;
+         }
+      }
+      assert!(complete.load(Ordering::Acquire), "component call never left the low-priority queue");
+   }
 }

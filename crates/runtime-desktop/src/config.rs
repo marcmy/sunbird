@@ -52,29 +52,34 @@ impl AppIcon {
 #[expect(clippy::struct_excessive_bools, reason = "the config's keys are flags")]
 pub struct LauncherConfig {
    /// The first-launch modal was answered or dismissed.
-   pub onboarded:          bool,
+   pub onboarded:            bool,
    /// The OS starts Sunbird's launcher at login.
-   pub auto_start:         bool,
+   pub auto_start:           bool,
    /// Windows opens Discord in the tray at login.
-   pub start_minimized:    bool,
+   pub start_minimized:      bool,
    /// The launcher downloads a newer loader before each start.
-   pub auto_update:        bool,
+   pub auto_update:          bool,
    /// Check themes installed from HTTPS links at startup.
-   pub update_themes:      bool,
+   pub update_themes:        bool,
    /// The loader rewrites `build_expiry`'s state so the build never reads
    /// as expired. On by default; an alpha install outlives its build stamp.
-   pub patch_build_expiry: bool,
+   pub patch_build_expiry:   bool,
    /// Unlocks unsupported developer tools (like installing any Discord build
    /// from manifests on Windows) and marks `/debug` reports accordingly.
-   pub developer_mode:     bool,
+   pub developer_mode:       bool,
    /// Sunbird's tray icon (menu bar icon on macOS) shows.
-   pub tray_icon:          bool,
+   pub tray_icon:            bool,
    /// Let long drafts use the space below plugin buttons.
-   pub wide_composer:      bool,
+   pub wide_composer:        bool,
+   /// Windows x64 UI pacing presets, applied only on the next start.
+   pub limit_foreground_fps: bool,
+   pub limit_background_fps: bool,
+   /// Collect local WASM timing and memory diagnostics on next start.
+   pub wasm_profiling:       bool,
    /// Where the launcher fetches the loader from on its next start, which
    /// the runtime's update checks follow from then on.
-   pub channel:            Channel,
-   pub icon:               AppIcon,
+   pub channel:              Channel,
+   pub icon:                 AppIcon,
 }
 
 impl Default for LauncherConfig {
@@ -89,6 +94,9 @@ impl Default for LauncherConfig {
          developer_mode:     false,
          tray_icon:          true,
          wide_composer:      false,
+         limit_foreground_fps: false,
+         limit_background_fps: false,
+         wasm_profiling:       false,
          channel:            Channel::Stable,
          icon:               AppIcon::Default,
       }
@@ -127,6 +135,9 @@ impl LauncherConfig {
             "developer_mode" => config.developer_mode = value,
             "tray_icon" => config.tray_icon = value,
             "wide_composer" => config.wide_composer = value,
+            "limit_foreground_fps" => config.limit_foreground_fps = value,
+            "limit_background_fps" => config.limit_background_fps = value,
+            "wasm_profiling" => config.wasm_profiling = value,
             _ => {},
          }
       }
@@ -136,7 +147,7 @@ impl LauncherConfig {
    #[must_use]
    pub fn render(self) -> String {
       let mut text = format!(
-         "onboarded={}\nauto_start={}\nstart_minimized={}\nauto_update={}\nupdate_themes={}\npatch_build_expiry={}\ndeveloper_mode={}\ntray_icon={}\nwide_composer={}\n",
+         "onboarded={}\nauto_start={}\nstart_minimized={}\nauto_update={}\nupdate_themes={}\npatch_build_expiry={}\ndeveloper_mode={}\ntray_icon={}\nwide_composer={}\nlimit_foreground_fps={}\nlimit_background_fps={}\nwasm_profiling={}\n",
          self.onboarded,
          self.auto_start,
          self.start_minimized,
@@ -145,7 +156,10 @@ impl LauncherConfig {
          self.patch_build_expiry,
          self.developer_mode,
          self.tray_icon,
-         self.wide_composer
+         self.wide_composer,
+         self.limit_foreground_fps,
+         self.limit_background_fps,
+         self.wasm_profiling
       );
       text.push_str("channel=");
       text.push_str(self.channel.name());
@@ -355,9 +369,47 @@ mod tests {
             && !defaults.developer_mode
             && defaults.tray_icon
             && !defaults.wide_composer
+            && !defaults.wasm_profiling
             && defaults.channel == Channel::Stable
             && defaults.icon == AppIcon::Default
       );
+   }
+
+   #[test]
+   fn frame_pacing_is_independent_and_opt_in() {
+      let defaults = LauncherConfig::parse("");
+      assert!(!defaults.limit_foreground_fps && !defaults.limit_background_fps);
+      let front = LauncherConfig::parse("limit_foreground_fps=true\nlimit_background_fps=bad\n");
+      assert!(front.limit_foreground_fps && !front.limit_background_fps);
+      let back = LauncherConfig::parse("limit_background_fps=true\n");
+      assert!(!back.limit_foreground_fps && back.limit_background_fps);
+      assert_eq!(LauncherConfig::parse(&front.render()), front);
+      assert_eq!(LauncherConfig::parse(&back.render()), back);
+   }
+
+   #[test]
+   fn wasm_profile_is_opt_in_and_ignores_invalid_values() {
+      assert!(!LauncherConfig::parse("").wasm_profiling);
+      assert!(!LauncherConfig::parse("wasm_profiling=yes").wasm_profiling);
+      assert!(LauncherConfig::parse("wasm_profiling=true").wasm_profiling);
+      assert!(!LauncherConfig::parse("wasm_profiling=true\nwasm_profiling=false").wasm_profiling);
+   }
+
+   #[test]
+   fn performance_settings_round_trip_independently() {
+      for foreground in [false, true] {
+         for background in [false, true] {
+            for profiling in [false, true] {
+               let config = LauncherConfig {
+                  limit_foreground_fps: foreground,
+                  limit_background_fps: background,
+                  wasm_profiling: profiling,
+                  ..LauncherConfig::default()
+               };
+               assert_eq!(LauncherConfig::parse(&config.render()), config);
+            }
+         }
+      }
    }
 
    #[test]
@@ -372,6 +424,9 @@ mod tests {
          developer_mode:     true,
          tray_icon:          false,
          wide_composer:      true,
+         limit_foreground_fps: true,
+         limit_background_fps: true,
+         wasm_profiling:       true,
          channel:            Channel::Prerelease,
          icon:               AppIcon::Custom,
       };

@@ -63,6 +63,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
+name = "better-chat-copy"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "better-folders"
 version = "0.2.0"
 dependencies = [
@@ -141,6 +148,27 @@ dependencies = [
 [[package]]
 name = "collapse-channels"
 version = "0.2.1"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "copy-attachment-links"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "copy-code-blocks"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "copy-message-timestamp"
+version = "0.1.0"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -870,8 +898,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "text-encoder"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "text-replace"
 version = "0.3.2"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "text-stats"
+version = "0.1.0"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -898,6 +940,13 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "unindent"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "unit-converter"
 version = "0.1.0"
 dependencies = [
  "sunbird-sdk",
