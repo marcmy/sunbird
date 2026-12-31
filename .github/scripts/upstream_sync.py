@@ -18,7 +18,9 @@ PROTECTED_PATHS = (".github", ".gitleaksignore", ".gitleaks.toml")
 REVIEW_PREFIXES = (
     ".cargo/", "crates/loader/", "crates/inject/", "crates/hook/",
     "crates/sigs/", "crates/sigscan/", "crates/patcher/",
-    "crates/patcher-web/", "frida/", "nix/", "web/tools/",
+    "crates/patcher-web/", "crates/plugin-harness/", "crates/plugin-pack/",
+    "crates/stand-in/", "crates/stand-in-demo/", "frida/", "nix/", "web/tools/",
+    "tools/", "scripts/",
 )
 REVIEW_FILES = (
     "cargo.toml", "cargo.lock", "flake.nix", "flake.lock", "crates/platform.rs",
@@ -41,18 +43,75 @@ VALIDATION = {
     "codeql.yml": ("Analyze (rust)", "Analyze (actions)", "Analyze (javascript-typescript)", "Analyze (python)"),
     "sync-tests.yml": ("Upstream sync tests",),
 }
-PUSH_ARGS = (
-    "-c", "http.https://github.com/.extraheader=",
+GIT_ARGS = (
+    "-c", "core.hooksPath=/dev/null",
+    "-c", "core.fsmonitor=false",
+    "-c", "core.attributesFile=/dev/null",
+    "-c", "filter.lfs.process=",
+    "-c", "filter.lfs.smudge=",
+    "-c", "filter.lfs.clean=",
+    "-c", "filter.lfs.required=false",
     "-c", "credential.helper=",
+    "-c", "http.extraheader=",
+    "-c", "http.https://github.com/.extraheader=",
+    "-c", "protocol.ext.allow=never",
+    "-c", "submodule.recurse=false",
+    "-c", "fetch.recurseSubmodules=false",
+)
+PUSH_ARGS = (
     "-c", "credential.helper=!gh auth git-credential",
     "push", "origin",
 )
+ENV_ALLOW = (
+    "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE",
+    "TMPDIR", "TMP", "TEMP", "GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE",
+)
+
+def command_env(env=None, authenticated=False):
+    original = os.environ if env is None else env
+    clean = {key: original[key] for key in ENV_ALLOW if key in original}
+    clean.update({
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_SYSTEM": "/dev/null",
+        "GIT_ATTR_NOSYSTEM": "1",
+        "GIT_LFS_SKIP_SMUDGE": "1",
+        "GIT_TERMINAL_PROMPT": "0",
+    })
+    if authenticated and original.get("GH_TOKEN"):
+        clean["GH_TOKEN"] = original["GH_TOKEN"]
+        clean["GH_PROMPT_DISABLED"] = "1"
+    return clean
+
+def git_output(*args, env=None, authenticated=False, text=True):
+    return subprocess.check_output(["git", *GIT_ARGS, *args], text=text,
+        env=command_env(env, authenticated))
+
+def git_process(*args, env=None, **kwargs):
+    return subprocess.run(["git", *GIT_ARGS, *args], env=command_env(env), **kwargs)
 
 def git(*args, env=None):
-    return subprocess.check_output(["git", *args], text=True, env=env).strip()
+    return git_output(*args, env=env).strip()
+
+def push(commit, ref, env=None):
+    git_output(*PUSH_ARGS, f"{commit}:{ref}", env=env, authenticated=True)
 
 def gh(*args, env=None):
-    return subprocess.check_output(["gh", *args], text=True, env=env).strip()
+    return subprocess.check_output(["gh", *args], text=True,
+        env=command_env(env, authenticated=True)).strip()
+
+def validate_git_config():
+    # Checkout is from the trusted fork base. Incoming attributes can select
+    # preconfigured filters/drivers, so refuse executable local configuration
+    # rather than invoking it on any candidate path. LFS is explicitly disabled.
+    result = git_process("config", "--includes", "--name-only", "--get-regexp",
+        r"^(filter\.|merge\..*\.driver$|diff\..*\.(command|textconv)$|diff\.external$|url\..*\.(insteadof|pushinsteadof)$)",
+        capture_output=True, text=True, check=False)
+    if result.returncode not in (0, 1):
+        raise RuntimeError("Cannot inspect effective Git configuration.")
+    harmless = {"filter.lfs.process", "filter.lfs.smudge", "filter.lfs.clean", "filter.lfs.required"}
+    if any(key.casefold() not in harmless for key in result.stdout.splitlines()):
+        raise RuntimeError("Executable Git configuration present; refuse candidate operations.")
 
 def note(message):
     print(message, flush=True)
@@ -62,8 +121,8 @@ def remote_tip(ref):
     return result.split()[0] if result else None
 
 def exists(revision, path):
-    return subprocess.run(
-        ["git", "cat-file", "-e", f"{revision}:{path}"],
+    return git_process(
+        "cat-file", "-e", f"{revision}:{path}",
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     ).returncode == 0
 
@@ -77,17 +136,17 @@ def preserve_automation(base):
 def prepare_merge(base, source):
     if git("rev-parse", "HEAD") != base:
         raise RuntimeError("Unexpected base checkout.")
-    subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "merge", "--no-edit",
-                    "--no-commit", "--no-ff", source], check=False)
+    validate_git_config()
+    git_process("merge", "--no-edit", "--no-commit", "--no-ff", source, check=False)
     if git("rev-parse", "--verify", "MERGE_HEAD") != source:
         raise RuntimeError("Merge did not enter the expected state.")
     preserve_automation(base)
-    conflict_raw = subprocess.check_output(["git", "diff", "--name-only", "--diff-filter=U", "-z"])
+    conflict_raw = git_output("diff", "--name-only", "--diff-filter=U", "-z", text=False)
     conflicts = os.fsdecode(conflict_raw).split("\0")[:-1]
     if conflicts:
         git("merge", "--abort")
         return None, conflicts
-    git("-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", "commit", "--no-edit")
+    git("-c", "commit.gpgsign=false", "commit", "--no-edit")
     candidate = git("rev-parse", "HEAD")
     verify_candidate(candidate, base, source, git("rev-parse", "HEAD^{tree}"))
     return candidate, []
@@ -101,11 +160,12 @@ def verify_candidate(candidate, base, source, expected_tree):
 
 def conflict_candidate(base, source):
     # Use upstream as the parent, so GitHub itself shows the real conflicts.
+    validate_git_config()
     git("checkout", "--detach", source)
     preserve_automation(base)
     timestamp = git("show", "-s", "--format=%cI", source)
     env = {**os.environ, "GIT_AUTHOR_DATE": timestamp, "GIT_COMMITTER_DATE": timestamp}
-    diff = subprocess.run(["git", "diff", "--cached", "--quiet"], check=False)
+    diff = git_process("diff", "--cached", "--quiet", check=False)
     if diff.returncode == 1:
         git("-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", "commit",
             "-m", "Preserve fork automation for main", env=env)
@@ -145,7 +205,7 @@ def job_state(jobs, required, run_id, sha):
 def paged_records(endpoint, field, *args):
     # --jq emits one JSON object per record and works on older gh releases as
     # well as new ones. Avoid --slurp, which requires a newer gh.
-    result = gh("api", "--paginate", "--jq", f".{field}[]", endpoint, *args)
+    result = gh("api", "--paginate", "--jq", f".{field}[]" if field else ".[]", endpoint, *args)
     return [json.loads(line) for line in result.splitlines() if line.strip()]
 
 def get_workflow_ids():
@@ -199,8 +259,7 @@ def wait_for_validation(branch, sha, timeout=45*60, interval=30):
         time.sleep(interval)
 
 def changed_paths(before, after):
-    raw = subprocess.check_output(
-        ["git", "diff", "--name-only", "--no-renames", "-z", before, after, "--"])
+    raw = git_output("diff", "--name-only", "--no-renames", "-z", before, after, "--", text=False)
     return os.fsdecode(raw).split("\0")[:-1]
 
 def is_review_path(path):
@@ -213,9 +272,15 @@ def is_review_path(path):
     return (lowered in REVIEW_FILES
             or "gate" in words or "gatekeeper" in words
             or lowered.startswith(REVIEW_PREFIXES)
-            or components[-1] == "build.rs"
-            or (lowered.startswith(("crates/runtime/", "crates/runtime-desktop/", "crates/runtime-mobile/"))
-                and components[-1] in ("cargo.toml", "cargo.lock"))
+            or components[-1] in ("build.rs", "cargo.toml", "cargo.lock", ".gitattributes", ".gitmodules",
+                                  "rust-toolchain", "rust-toolchain.toml", "rustfmt.toml", ".rustfmt.toml",
+                                  "pyproject.toml", "package.json", "package-lock.json", "pnpm-lock.yaml",
+                                  "yarn.lock", "makefile", "justfile", "cmakelists.txt", "build.ninja",
+                                  "test.rs", "tests.rs", "fixture.rs", "fixtures.rs",
+                                  "clippy.toml", ".clippy.toml", ".tombi.toml", ".cade", ".coderabbit.yaml")
+            or any(part in components for part in (".cargo", "tests", "test", "fixtures", "testdata",
+                                                     "benches", "validation", "tooling"))
+            or components[-1].startswith(("test_", "test-", "validate_", "validate-"))
             or any(term in lowered for term in REVIEW_TERMS))
 
 def review_paths(base, source, candidate):
@@ -234,7 +299,7 @@ def publish(candidate, base, ref):
         raise RuntimeError("Main advanced during validation; retry from its new tip.")
     # Git rejects concurrent non-fast-forward updates. Never force, never
     # bypass a repository rule, and never recreate the validated merge.
-    git(*PUSH_ARGS, f"{candidate}:{ref}")
+    push(candidate, ref)
     if remote_tip(ref) != candidate:
         raise RuntimeError("Main did not retain the validated SHA; inspect its current tip.")
 
@@ -252,7 +317,7 @@ def stage(candidate, base, source, env):
             raise RuntimeError("Validation ref changed during fetch.")
         verify_candidate(candidate, base, source, expected_tree)
     else:
-        git(*PUSH_ARGS, f"{candidate}:{ref}", env=env)
+        push(candidate, ref, env)
     if remote_tip(ref) != candidate:
         raise RuntimeError("Staged ref is not the expected commit.")
     wait_for_validation(ref.removeprefix("refs/heads/"), candidate)
@@ -269,7 +334,7 @@ def open_conflict_pr(base, source, conflicts, env):
     if previous and previous != candidate:
         raise RuntimeError("Conflict ref differs from generated commit; inspect it manually.")
     if not previous:
-        git(*PUSH_ARGS, f"{candidate}:{ref}", env=env)
+        push(candidate, ref, env)
     if remote_tip(ref) != candidate:
         raise RuntimeError("Conflict ref changed.")
     body = (
@@ -304,7 +369,7 @@ def open_review_pr(base, source, candidate, paths, env):
         verify_candidate(existing, base, source, tree)
         candidate = existing
     else:
-        git(*PUSH_ARGS, f"{candidate}:{ref}", env=env)
+        push(candidate, ref, env)
     if remote_tip(ref) != candidate:
         raise RuntimeError("Review ref changed.")
     body = (
@@ -337,6 +402,30 @@ def route_candidate(base, source, candidate, conflicts, env):
         gh("workflow", "run", workflow, "--repo", REPO, "--ref", "main")
     # Keep validation refs for audit/retry.
 
+def existing_review(base, source):
+    prefixes = ("upstream-conflict/main/", "upstream-review/main/")
+    endpoint = f"repos/{REPO}/pulls"
+    def own(pr):
+        return (pr["head"].get("repo") or {}).get("full_name", "").casefold() == REPO.casefold()
+    opened = paged_records(endpoint, None, "--method", "GET",
+        "-f", "state=open", "-f", "base=main", "-f", "per_page=100")
+    for pr in opened:
+        if own(pr) and pr["head"]["ref"].startswith(prefixes):
+            return pr
+    # A closed, unmerged deterministic PR is a rejected or held sync. Don't
+    # recreate it until a new base/source pair changes the branch identity.
+    for prefix in prefixes:
+        branch = f"{prefix}{source}-{base}"
+        history = paged_records(endpoint, None, "--method", "GET",
+            "-f", "state=all", "-f", "base=main", "-f", f"head=marcmy:{branch}",
+            "-f", "per_page=100")
+        for pr in history:
+            if own(pr) and pr["head"]["ref"] == branch and (
+                pr["state"] == "open" or (pr["state"] == "closed" and not pr["merged_at"])
+            ):
+                return pr
+    return None
+
 def main():
     if os.environ.get("GITHUB_REPOSITORY") != REPO or os.environ.get("GITHUB_REF") != BASE_REF:
         raise RuntimeError("Sync runs only on the canonical fork main.")
@@ -345,21 +434,29 @@ def main():
     if not os.environ.get("GH_TOKEN"):
         raise RuntimeError("Sync requires the repository-scoped GITHUB_TOKEN.")
     stage_env = os.environ.copy()
+    validate_git_config()
+    urls = [git("remote", "get-url", "--all", "origin").splitlines(),
+            git("remote", "get-url", "--push", "--all", "origin").splitlines()]
+    canonical = ("https://github.com/marcmy/sunbird", "https://github.com/marcmy/sunbird.git")
+    if any(len(group) != 1 or group[0] not in canonical for group in urls):
+        raise RuntimeError("Origin must be the single canonical public HTTPS fork.")
+    git("config", "--local", "user.name", "github-actions[bot]")
+    git("config", "--local", "user.email", "41898282+github-actions[bot]@users.noreply.github.com")
     base = git("rev-parse", "HEAD")
+    if base != os.environ.get("GITHUB_SHA"):
+        raise RuntimeError("Checkout is not the workflow event commit.")
     if remote_tip(BASE_REF) != base:
         raise RuntimeError("Main advanced before sync.")
     git("fetch", "--no-tags", UPSTREAM_URL, UPSTREAM_REF)
     source = git("rev-parse", "FETCH_HEAD")
-    if subprocess.run(["git", "merge-base", "--is-ancestor", source, base], check=False).returncode == 0:
+    if git_process("merge-base", "--is-ancestor", source, base, check=False).returncode == 0:
         note("Main already contains upstream.")
         return
-    existing = json.loads(gh("pr", "list", "--repo", REPO, "--state", "open", "--base", "main",
-                             "--limit", "100", "--json", "number,headRefName,isCrossRepository"))
-    for pr in existing:
-        if not pr["isCrossRepository"] and pr["headRefName"].startswith(
-            ("upstream-conflict/main/", "upstream-review/main/")):
-            note(f"Existing upstream review PR #{pr['number']} remains untouched; rerun sync after review.")
-            return
+    existing = existing_review(base, source)
+    if existing:
+        note(f"Existing upstream review PR #{existing['number']} remains untouched; "
+             "a closed-unmerged review is held until the base/upstream pair changes.")
+        return
     candidate, conflicts = prepare_merge(base, source)
     route_candidate(base, source, candidate, conflicts, stage_env)
 

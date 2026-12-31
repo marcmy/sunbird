@@ -23,4 +23,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Verify exact checked-out commit
+        run: test "$(git -c core.hooksPath=/dev/null rev-parse HEAD)" = "$GITHUB_SHA"
       - run: python3 -m unittest discover -v -s .github/scripts -p test_upstream_sync.py

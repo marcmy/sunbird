@@ -69,6 +69,54 @@ class CheckTests(unittest.TestCase):
             sync.wait_for_validation("stage", sha, timeout=0)
         self.assertEqual(sum(call[:2] == ("workflow", "run") for call in calls), 1)
 
+    def test_paginated_open_review_detection_includes_later_pages(self):
+        prs = [{"number": n, "state": "open", "head": {"ref": f"feature/{n}", "repo": {"full_name": sync.REPO}}} for n in range(1, 102)]
+        prs.append({"number": 102, "state": "open", "head": {"ref": "upstream-review/main/late", "repo": {"full_name": sync.REPO}}})
+        with patch.object(sync, "gh", return_value="\n".join(map(json.dumps, prs))) as gh:
+            hold = sync.existing_review("a"*40, "b"*40)
+        self.assertEqual(hold["number"], 102)
+        self.assertIn("--paginate", gh.call_args.args)
+        self.assertIn("state=open", gh.call_args.args)
+
+    def test_closed_unmerged_exact_review_holds_but_new_upstream_proceeds(self):
+        base, source = "a"*40, "b"*40
+        for prefix in ("upstream-review/main/", "upstream-conflict/main/"):
+            branch = f"{prefix}{source}-{base}"
+            closed = {"number": 103, "state": "closed", "merged_at": None,
+                      "head": {"ref": branch, "repo": {"full_name": sync.REPO}}}
+            def fake(*args, **kwargs):
+                self.assertIn("--paginate", args)
+                return json.dumps(closed) if f"head=marcmy:{branch}" in args and "state=all" in args else ""
+            with patch.object(sync, "gh", side_effect=fake):
+                self.assertEqual(sync.existing_review(base, source)["number"], 103)
+                self.assertIsNone(sync.existing_review(base, "c"*40))
+
+    def test_sensitive_validation_infrastructure_paths_reviewed(self):
+        paths = ["plugins/sample/.cargo/config.toml", "crates/sample/Cargo.lock",
+            "plugins/sample/Cargo.toml", ".gitattributes", "nested/.gitattributes",
+            ".gitmodules", "crates/plugin-harness/src/main.rs", "crates/plugin-pack/src/lib.rs",
+            "crates/stand-in/src/lib.rs", "crates/stand-in-demo/src/main.rs",
+            "crates/sample/tests/fixture.json", "crates/sample/fixtures/data",
+            "tools/validate.py", "scripts/test-plugins.nu", "web/tools/bundle-plugins.ts",
+            ".gitleaks.toml"]
+        for path in paths:
+            with self.subTest(path=path):
+                self.assertTrue(sync.is_review_path(path))
+        self.assertFalse(sync.is_review_path("plugins/sample/src/display.rs"))
+        self.assertFalse(sync.is_review_path("crates/runtime-desktop/src/render.rs"))
+
+    def test_git_environment_strips_tokens_and_unsafe_config(self):
+        supplied = {"PATH": "/usr/bin", "HOME": "/tmp", "GH_TOKEN": "fixture",
+                    "GITHUB_TOKEN": "fixture", "GIT_CONFIG_COUNT": "1",
+                    "GIT_CONFIG_KEY_0": "core.hooksPath", "GIT_CONFIG_VALUE_0": "/tmp",
+                    "GIT_DIR": "/tmp/bad", "GIT_LFS_SKIP_SMUDGE": "0", "SOME_SECRET": "fixture"}
+        clean = sync.command_env(supplied)
+        for key in ("GH_TOKEN", "GITHUB_TOKEN", "SOME_SECRET", "GIT_CONFIG_COUNT", "GIT_DIR"):
+            self.assertNotIn(key, clean)
+        self.assertEqual(clean["GIT_LFS_SKIP_SMUDGE"], "1")
+        self.assertEqual(sync.command_env(supplied, authenticated=True)["GH_TOKEN"], "fixture")
+        self.assertNotIn("GITHUB_TOKEN", sync.command_env(supplied, authenticated=True))
+
     def test_windows_source_gate_required(self):
         self.assertIn("Windows x64 source checks", sync.VALIDATION["fork-source-ci.yml"])
 
@@ -109,6 +157,47 @@ class GitTests(unittest.TestCase):
         p = Path(filename)
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(text)
+
+    def test_custom_executable_merge_config_rejected_before_checkout(self):
+        for setting in ("filter.fixture.smudge", "merge.fixture.driver", "diff.fixture.textconv"):
+            self.git("config", setting, "false")
+            with self.assertRaisesRegex(RuntimeError, "Executable Git configuration"):
+                sync.prepare_merge(self.base, self.source)
+            self.assertEqual(self.git("rev-parse", "HEAD"), self.base)
+            self.git("config", "--unset", setting)
+
+    def test_candidate_lfs_filter_is_disabled_and_attributes_require_review(self):
+        self.git("checkout", "-q", "upstream")
+        self.write(".gitattributes", "*.fixture filter=lfs")
+        self.write("sample.fixture", "raw fixture bytes")
+        self.git("add", ".")
+        self.git("commit", "-qm", "add attributes and fixture")
+        source = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "main")
+        self.git("config", "filter.lfs.smudge", "false")
+        self.git("config", "filter.lfs.clean", "false")
+        self.git("config", "filter.lfs.process", "false")
+        self.git("config", "filter.lfs.required", "true")
+        candidate, conflicts = sync.prepare_merge(self.base, source)
+        self.assertFalse(conflicts)
+        self.assertEqual(Path("sample.fixture").read_text(), "raw fixture bytes")
+        self.assertEqual(sync.review_paths(self.base, source, candidate), [".gitattributes"])
+
+    def test_hooks_disabled_on_merge_and_authenticated_push(self):
+        remote = Path(self.tmp.name) / "remote.git"
+        self.git("init", "--bare", "-q", str(remote))
+        self.git("remote", "add", "origin", str(remote))
+        hooks = Path(self.tmp.name) / "hooks"
+        hooks.mkdir()
+        for name in ("pre-commit", "pre-push", "post-checkout"):
+            p = hooks / name
+            p.write_text("#!/bin/sh\nexit 1\n")
+            p.chmod(0o755)
+        self.git("config", "core.hooksPath", str(hooks))
+        candidate, conflicts = sync.prepare_merge(self.base, self.source)
+        self.assertFalse(conflicts)
+        sync.push(candidate, "refs/heads/stage", dict(os.environ))
+        self.assertEqual(sync.remote_tip("refs/heads/stage"), candidate)
 
     def test_clean_merge_preserves_automation_and_ancestry(self):
         candidate, conflicts = sync.prepare_merge(self.base, self.source)
@@ -229,7 +318,6 @@ class GitTests(unittest.TestCase):
         self.write("crates/runtime/src/performance.rs", "ordinary performance")
         self.write("crates/runtime/src/gateway.rs", "ordinary event routing")
         self.write("plugins/sample/src/display.rs", "ordinary plugin")
-        self.write("plugins/sample/Cargo.toml", "ordinary plugin metadata")
         self.git("add", ".")
         self.git("commit", "-qm", "ordinary UI and plugin sources")
         source = self.git("rev-parse", "HEAD")
