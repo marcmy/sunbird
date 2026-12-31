@@ -56,6 +56,13 @@ jobs:
           else
             echo 'No standalone updater crate on this branch.'
           fi
+      - name: Type-check standalone utility plugins and run bounded helper fixtures
+        run: |
+          nix develop --no-update-lock-file .#source-ci --command cargo check --locked --manifest-path plugins/Cargo.toml --target wasm32-unknown-unknown -p text-stats -p unit-converter -p text-encoder
+          for file in plugins/text-stats/src/stats.rs plugins/unit-converter/src/units.rs plugins/text-encoder/src/encoding.rs; do
+            nix develop --no-update-lock-file .#source-ci --command rustc --edition=2024 --test "$file" -o "$RUNNER_TEMP/qol-utility-test"
+            "$RUNNER_TEMP/qol-utility-test"
+          done
       - name: Ensure checks did not rewrite lockfiles
         run: git diff --exit-code -- Cargo.lock plugins/Cargo.lock flake.lock frida/package-lock.json tools/update-core/Cargo.lock
   windows:
