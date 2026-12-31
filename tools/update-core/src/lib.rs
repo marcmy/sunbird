@@ -366,4 +366,30 @@ mod tests {
       assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
       fs::remove_dir_all(root).unwrap();
    }
+   #[cfg(windows)]
+   #[test]
+   fn existing_state_replacement_and_sharing_failure_are_safe() {
+      use std::os::windows::fs::OpenOptionsExt as _;
+      let n = NEXT.fetch_add(1, Ordering::Relaxed);
+      let root = std::env::temp_dir().join(format!("update-windows-replace-{}-{n}", std::process::id()));
+      fs::create_dir(&root).unwrap();
+      let state = root.join("state.json");
+      atomic_replace(&root, b"old").unwrap();
+
+      // Existing readers may deny deletion/rename. The failed commit must
+      // preserve the old record and remove the failed staging file.
+      const FILE_SHARE_READ: u32 = 1;
+      let reader = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&state).unwrap();
+      assert!(atomic_replace(&root, b"new").is_err());
+      assert_eq!(fs::read(&state).unwrap(), b"old");
+      assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+      drop(reader);
+
+      // The normal path must replace the existing file, not delete it first.
+      atomic_replace(&root, b"new").unwrap();
+      assert_eq!(fs::read(&state).unwrap(), b"new");
+      assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+      fs::remove_dir_all(root).unwrap();
+   }
+
 }
