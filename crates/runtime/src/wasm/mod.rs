@@ -28,6 +28,7 @@ mod ipc;
 pub mod json;
 pub mod pages;
 pub mod picks;
+mod profiling;
 pub mod regex;
 mod secrets;
 pub mod session;
@@ -233,6 +234,8 @@ pub struct Guest {
    allowed:  Duration,
    /// `None` until `init` returns. The executor turns a refusal into the failed state.
    init:     Option<Result<(), String>>,
+   /// Present only for opt-in profiling; no limiter or counters otherwise.
+   profile: Option<Box<profiling::Profile>>,
    /// While `on-request` runs on a request that can be held: the token the
    /// plugin asked to hold it under, if it did.
    hold:     imports::HoldAsk,
@@ -476,6 +479,56 @@ pub struct Host {
 }
 
 static HOST: OnceLock<Host> = OnceLock::new();
+static PROFILING: OnceLock<bool> = OnceLock::new();
+
+/// Set once before the desktop host starts. Persisted changes apply on restart.
+pub fn configure_profiling(enabled: bool) {
+   let _ = PROFILING.set(enabled);
+}
+
+/// Whether this process was started with profiling enabled.
+#[must_use]
+pub fn profiling_enabled() -> bool {
+   PROFILING.get().copied().unwrap_or(false)
+}
+
+/// Snapshot currently running WASM stores without waiting on busy plugins.
+/// No report is written or transmitted by the runtime.
+#[must_use]
+pub fn profile_report() -> Option<String> {
+   if !profiling_enabled() {
+      return None;
+   }
+   let Some(host) = host() else {
+      return Some("WASM runtime is not running.".to_owned());
+   };
+   let Ok(plugins) = host.plugins.try_lock() else {
+      return Some("Plugin registry is busy. Try again.".to_owned());
+   };
+   let snapshot = plugins.values().cloned().collect::<Vec<_>>();
+   drop(plugins);
+   let mut profiles = Vec::new();
+   let mut skipped = 0usize;
+   for plugin in snapshot {
+      let session = match plugin.state.try_lock() {
+         Ok(state) => match &*state {
+            Lifecycle::Running { session, .. } => Arc::clone(session),
+            _ => continue,
+         },
+         Err(_) => {
+            skipped += 1;
+            continue;
+         },
+      };
+      if let Some(profile) = session.profile_snapshot() {
+         profiles.push((plugin.shared.name.clone(), profile));
+      } else {
+         skipped += 1;
+      }
+   }
+   Some(profiling::format_report(profiles, skipped))
+}
+
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
    mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -947,6 +1000,7 @@ impl Host {
          cpu_at:   Duration::ZERO,
          allowed:  Duration::ZERO,
          init:     None,
+         profile:  profiling_enabled().then(|| Box::new(profiling::Profile::default())),
          hold:     imports::HoldAsk::Closed,
          clicked:       bindings::sunbird::plugin::ui::ClickSpot::Message,
          clicked_piece: None,
@@ -955,9 +1009,13 @@ impl Host {
       let mut store = session::store(&self.engine, guest);
       session::arm(&mut store, INSTANTIATE_BUDGET);
       self.clock.enter();
+      let profile_started = store.data().profile.as_ref().map(|_| Instant::now());
       let instance = futures::executor::block_on(pre.instantiate_async(&mut store))
          .and_then(|instance| Exports::load(&mut store, pre, &instance));
       self.clock.leave();
+      if let Some(started) = profile_started {
+         session::record_profile(&mut store, profiling::Phase::Instantiate, started.elapsed());
+      }
       let instance = match instance {
          Ok(instance) => Arc::new(instance),
          Err(err) => {

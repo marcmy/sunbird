@@ -1,0 +1,53 @@
+name: WASM profile checks
+on:
+  pull_request:
+    paths:
+      - 'crates/runtime/src/wasm/**'
+      - 'crates/runtime-desktop/src/config.rs'
+      - 'crates/runtime-desktop/src/gpui/**'
+      - 'crates/runtime-desktop/src/gpui.rs'
+      - 'crates/runtime-desktop/src/lib.rs'
+      - '.github/workflows/wasm-profile-checks.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: wasm-profile-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  source-checks:
+    name: WASM profile source checks
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify exact checked-out commit
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Rust toolchain and LLVM
+        shell: pwsh
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
+          rustup override set stable-x86_64-pc-windows-msvc
+          rustc --version
+          $llvm = "C:\Program Files\LLVM\bin"
+          if (!(Test-Path "$llvm\clang-cl.exe")) { throw "LLVM clang-cl unavailable" }
+          $llvm | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          "LIBCLANG_PATH=$llvm" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Standalone profile tests
+        shell: pwsh
+        run: |
+          rustc --edition 2024 --test crates/runtime/src/wasm/profiling/stats.rs -o "$env:RUNNER_TEMP\profile-tests.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$env:RUNNER_TEMP\profile-tests.exe"
+      - name: Integrated source and tests compile
+        run: cargo check --locked -p phoenix-runtime-desktop --tests
+      - name: Runtime library tests (including real Wasmtime memory)
+        run: cargo test --locked -p phoenix-runtime --lib
+      - name: Desktop configuration tests
+        run: cargo test --locked -p phoenix-runtime-desktop --lib config::tests
