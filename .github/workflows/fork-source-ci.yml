@@ -6,6 +6,7 @@ on:
       - main
       - 'sync/validated/**'
       - 'upstream-conflict/main/**'
+      - 'upstream-review/main/**'
   pull_request:
     branches: [main]
 permissions:
@@ -32,8 +33,17 @@ jobs:
         run: nix develop --no-update-lock-file .#source-ci --command cargo test --locked --lib -p phoenix-icon -p phoenix-wire -p phoenix-themes -p sunbird-sdk-macros
       - name: Verify plugin manifest and lock consistency
         run: nix develop --no-update-lock-file .#source-ci --command cargo metadata --locked --manifest-path plugins/Cargo.toml --format-version 1 >/dev/null
+      - name: Run standalone updater tests when the independent crate is present
+        run: |
+          if test -e tools/update-core/Cargo.toml || test -e tools/update-core/Cargo.lock; then
+            test -f tools/update-core/Cargo.toml
+            test -f tools/update-core/Cargo.lock
+            nix develop --no-update-lock-file .#source-ci --command cargo test --locked --manifest-path tools/update-core/Cargo.toml
+          else
+            echo 'No standalone updater crate on this branch.'
+          fi
       - name: Ensure checks did not rewrite lockfiles
-        run: git diff --exit-code -- Cargo.lock plugins/Cargo.lock flake.lock frida/package-lock.json
+        run: git diff --exit-code -- Cargo.lock plugins/Cargo.lock flake.lock frida/package-lock.json tools/update-core/Cargo.lock
   windows:
     name: Windows x64 source checks
     runs-on: windows-2025
@@ -65,5 +75,19 @@ jobs:
         run: cargo test --locked --lib -p phoenix-runtime
       - name: Desktop configuration tests
         run: cargo test --locked --lib -p phoenix-runtime-desktop config::tests
+      - name: Pacing and recovery tests when frame-pacing module is present
+        shell: pwsh
+        run: |
+          if (Test-Path crates/runtime-desktop/src/frame_pacing/policy.rs) {
+            $tests = cargo test --locked --lib -p phoenix-runtime-desktop -- --list
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            foreach ($filter in @('frame_pacing::policy::tests', 'safe_mode::pacing_tests')) {
+              if (!($tests | Select-String -SimpleMatch "${filter}::")) { throw "Expected tests missing: $filter" }
+              cargo test --locked --lib -p phoenix-runtime-desktop $filter
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+          } else {
+            Write-Host 'Frame pacing module is not present on this branch.'
+          }
       - name: Ensure checks did not rewrite lockfiles
-        run: git diff --exit-code -- Cargo.lock plugins/Cargo.lock flake.lock frida/package-lock.json
+        run: git diff --exit-code -- Cargo.lock plugins/Cargo.lock flake.lock frida/package-lock.json tools/update-core/Cargo.lock

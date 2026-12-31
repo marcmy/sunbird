@@ -6,6 +6,7 @@ on:
       - main
       - 'sync/validated/**'
       - 'upstream-conflict/main/**'
+      - 'upstream-review/main/**'
   pull_request:
     branches: [main]
 permissions:
@@ -35,6 +36,16 @@ jobs:
       - name: Audit plugin workspace
         if: ${{ !cancelled() }}
         run: nix shell --no-update-lock-file --inputs-from . nixpkgs#cargo-audit --command cargo-audit audit --file plugins/Cargo.lock
+      - name: Audit standalone updater lock when present
+        if: ${{ !cancelled() }}
+        run: |
+          if test -e tools/update-core/Cargo.toml || test -e tools/update-core/Cargo.lock; then
+            test -f tools/update-core/Cargo.toml
+            test -f tools/update-core/Cargo.lock
+            nix shell --no-update-lock-file --inputs-from . nixpkgs#cargo-audit --command cargo-audit audit --file tools/update-core/Cargo.lock
+          else
+            echo 'No standalone updater crate on this branch.'
+          fi
       - name: Audit JavaScript lockfile (no install scripts)
         if: ${{ !cancelled() }}
         working-directory: frida
@@ -60,7 +71,7 @@ jobs:
         run: |
           report="$RUNNER_TEMP/gitleaks-redacted.json"
           status=0
-          nix shell --no-update-lock-file --inputs-from . nixpkgs#gitleaks --command gitleaks dir --redact=100 --no-banner --report-format json --report-path "$report" . || status=$?
+          nix shell --no-update-lock-file --inputs-from . nixpkgs#gitleaks --command gitleaks dir --config .gitleaks.toml --ignore-gitleaks-allow --redact=100 --no-banner --report-format json --report-path "$report" . || status=$?
           if test -s "$report"; then
             jq -c '.[] | {File, StartLine, EndLine, RuleID}' "$report"
             rm -f "$report"

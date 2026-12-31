@@ -14,7 +14,7 @@ name: "CodeQL Advanced"
 on:
   workflow_dispatch:
   push:
-    branches: [ "main", "sync/validated/**", "upstream-conflict/main/**" ]
+    branches: [ "main", "sync/validated/**", "upstream-conflict/main/**", "upstream-review/main/**" ]
   pull_request:
     branches: [ "main" ]
   schedule:
@@ -22,6 +22,10 @@ on:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   analyze:
