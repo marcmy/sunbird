@@ -22,6 +22,7 @@ members  = [
   "crates/ui-mobile",
   "crates/wire",
 ]
+exclude  = [ "tools/update-core" ] # Standalone verification tests; no client build.
 resolver = "3"
 
 [workspace.package]

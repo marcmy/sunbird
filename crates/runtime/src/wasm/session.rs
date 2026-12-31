@@ -67,6 +67,7 @@ use crate::wasm::{
    Shared,
    host,
    lock,
+   profiling::{Phase, Profile},
 };
 
 /// How long a blocking hook waits for the executor to finish a step on its
@@ -150,6 +151,11 @@ impl Session {
 
    pub(crate) fn start(&self, live: Live) {
       *lock(&self.live) = Some(live);
+   }
+
+   /// Explicit diagnostics must never wait for a running callback.
+   pub(super) fn profile_snapshot(&self) -> Option<Profile> {
+      self.live.try_lock().ok()?.as_ref()?.store.data().profile.as_deref().cloned()
    }
 
    /// Drops the store, which drops every resource and so every registration.
@@ -275,8 +281,16 @@ impl Session {
       );
       host.clock.leave();
       let took = started.elapsed();
+      let cpu = if store.data().profile.is_some() || took > BLOCKING_SLOW {
+         thread_cpu()
+      } else {
+         None
+      };
+      if let Some(profile) = store.data_mut().profile.as_deref_mut() {
+         profile.record(Phase::Blocking, took, cpu);
+      }
       if took > BLOCKING_SLOW {
-         let cpu = thread_cpu().map_or_else(
+         let cpu = cpu.map_or_else(
             || "unavailable".to_owned(),
             |now| format!("{:?}", now.saturating_sub(store.data().cpu_at)),
          );
@@ -405,13 +419,18 @@ impl Session {
       arm(store, ASYNC_BUDGET.saturating_sub(store.data().burst));
       let waker = Waker::from(Arc::new(Wakes(Arc::downgrade(self))));
       clock.enter();
+      let profile_started = store.data().profile.as_ref().map(|_| Instant::now());
       let polled = {
          let mut driven = pin!(store.run_concurrent(async |_| std::future::pending::<()>().await));
          driven.as_mut().poll(&mut Context::from_waker(&waker))
       };
       clock.leave();
       let guest = store.data_mut();
-      guest.burst += thread_cpu().unwrap_or_default().saturating_sub(guest.cpu_at);
+      let cpu = thread_cpu();
+      guest.burst += cpu.unwrap_or_default().saturating_sub(guest.cpu_at);
+      if let (Some(started), Some(profile)) = (profile_started, guest.profile.as_deref_mut()) {
+         profile.record(Phase::Async, started.elapsed(), cpu);
+      }
       match polled {
          Poll::Ready(Err(err)) => Some(err),
          Poll::Ready(Ok(())) | Poll::Pending => {
@@ -445,6 +464,9 @@ fn ticks(budget: Duration) -> u64 {
 /// waiting on Discord's startup, isn't running.
 pub(crate) fn store(engine: &Engine, guest: Guest) -> Store<Guest> {
    let mut store = Store::new(engine, guest);
+   if store.data().profile.is_some() {
+      store.limiter(|guest| guest.profile.as_deref_mut().expect("profile lives as long as store"));
+   }
    store.epoch_deadline_callback(|state| {
       let guest = state.data();
       let left = thread_cpu()
@@ -460,9 +482,19 @@ pub(crate) fn store(engine: &Engine, guest: Guest) -> Store<Guest> {
 /// Lets the guest in `store` use `allowed` CPU time on this thread from now.
 pub(crate) fn arm(store: &mut Store<Guest>, allowed: Duration) {
    let guest = store.data_mut();
-   guest.cpu_at = thread_cpu().unwrap_or_default();
+   let cpu = thread_cpu();
+   guest.cpu_at = cpu.unwrap_or_default();
+   if let Some(profile) = guest.profile.as_deref_mut() {
+      profile.begin_cpu(cpu);
+   }
    guest.allowed = allowed;
    store.set_epoch_deadline(ticks(allowed).max(1));
+}
+
+pub(super) fn record_profile(store: &mut Store<Guest>, phase: Phase, wall: Duration) {
+   if let Some(profile) = store.data_mut().profile.as_deref_mut() {
+      profile.record(phase, wall, thread_cpu());
+   }
 }
 
 /// CPU time the calling thread has used.
