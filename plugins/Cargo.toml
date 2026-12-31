@@ -17,6 +17,8 @@ members  = [
   "clear-urls",
   "clip-upload",
   "collapse-channels",
+  "copy-attachment-links",
+  "copy-code-blocks",
   "copy-user-urls",
   "ctrl-enter-send",
   "cursor-screenshare",

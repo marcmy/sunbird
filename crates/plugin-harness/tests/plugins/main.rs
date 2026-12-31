@@ -22,6 +22,8 @@ mod character_counter;
 mod clear_urls;
 mod clip_upload;
 mod collapse_channels;
+mod copy_attachment_links;
+mod copy_code_blocks;
 mod copy_user_urls;
 mod ctrl_enter_send;
 mod cursor_screenshare;
