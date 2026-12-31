@@ -59,9 +59,10 @@ jobs:
           # Reuse the stand-in and plugin-pack built by the preceding synthetic test.
           nix develop --no-update-lock-file .#source-ci --command target/dev-fast/plugin-pack --dev \
             plugins/better-chat-copy plugins/copy-attachment-links plugins/copy-code-blocks \
-            plugins/copy-message-timestamp --out "$SUNBIRD_PLUGINS"
+            plugins/copy-message-timestamp plugins/text-stats plugins/unit-converter \
+            plugins/text-encoder --out "$SUNBIRD_PLUGINS"
           # Require every expected test to be present before running the synthetic bodies.
-          for spec in better_chat_copy:2 copy_attachment_links:1 copy_code_blocks:2 copy_message_timestamp:1; do
+          for spec in better_chat_copy:2 copy_attachment_links:1 copy_code_blocks:2 copy_message_timestamp:1 text_stats:1 unit_converter:1 text_encoder:1; do
             module="${spec%:*}"
             expected_count="${spec#*:}"
             listed="$(nix develop --no-update-lock-file .#source-ci --command cargo test --locked --profile dev-fast -p plugin-harness --test plugins "$module::" -- --list)"
