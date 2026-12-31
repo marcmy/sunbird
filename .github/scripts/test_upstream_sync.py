@@ -69,6 +69,100 @@ class CheckTests(unittest.TestCase):
             sync.wait_for_validation("stage", sha, timeout=0)
         self.assertEqual(sum(call[:2] == ("workflow", "run") for call in calls), 1)
 
+    # Explicit expected set independent of the production map. This prevents a
+    # missing supplemental gate from being silently mirrored by the fixture.
+    EXPECTED_VALIDATION = {
+        "fork-source-ci.yml": ("Source checks", "Windows x64 source checks"),
+        "fork-security.yml": ("Dependency audit", "Workflow and secret scan"),
+        "codeql.yml": ("Analyze (rust)", "Analyze (actions)", "Analyze (javascript-typescript)", "Analyze (python)"),
+        "sync-tests.yml": ("Upstream sync tests",),
+        "update-core.yml": ("Synthetic update core (ubuntu-latest)", "Synthetic update core (windows-latest)"),
+        "wasm-profile-checks.yml": ("WASM profile source checks",),
+        "windows-performance.yml": ("Windows performance source checks",),
+    }
+
+    def validation_fixture(self, missing_job=None, failed_job=None, spoof_workflow=None,
+                           spoof_field=None):
+        sha = "a"*40
+        dispatched = []
+        ids = {name: 100 + i for i, name in enumerate(self.EXPECTED_VALIDATION)}
+        def fake_gh(*args, **kwargs):
+            if args[:2] == ("workflow", "run"):
+                self.assertEqual(args[3:], ("--repo", sync.REPO, "--ref", "stage"))
+                dispatched.append(int(args[2]))
+                return ""
+            for workflow, identifier in ids.items():
+                run_id = 1000 + identifier
+                if args == ("api", f"repos/{sync.REPO}/actions/workflows/{workflow}"):
+                    metadata = {"id": identifier, "path": f".github/workflows/{workflow}", "state": "active"}
+                    if workflow == spoof_workflow and spoof_field == "metadata":
+                        metadata["path"] = ".github/workflows/other.yml"
+                    return json.dumps(metadata)
+                if f"repos/{sync.REPO}/actions/workflows/{identifier}/runs" in args:
+                    if identifier not in dispatched:
+                        return ""
+                    self.assertIn("event=workflow_dispatch", args)
+                    self.assertIn(f"head_sha={sha}", args)
+                    self.assertIn("branch=stage", args)
+                    run = {"id": run_id, "head_sha": sha, "head_branch": "stage",
+                           "event": "workflow_dispatch", "workflow_id": identifier,
+                           "path": f".github/workflows/{workflow}@stage",
+                           "run_attempt": 1, "status": "completed", "conclusion": "success",
+                           "repository": {"full_name": sync.REPO}, "head_repository": {"full_name": sync.REPO}}
+                    if workflow == spoof_workflow:
+                        if spoof_field == "path":
+                            run["path"] = ".github/workflows/other.yml@stage"
+                        if spoof_field == "id":
+                            run["workflow_id"] = 9999
+                    return json.dumps(run)
+                if f"repos/{sync.REPO}/actions/runs/{run_id}/attempts/1/jobs?per_page=100" in args:
+                    jobs = [
+                        {"id": run_id*10+i, "name": name, "status": "completed",
+                         "conclusion": "failure" if name == failed_job else "success",
+                         "run_id": run_id, "head_sha": sha}
+                        for i, name in enumerate(self.EXPECTED_VALIDATION[workflow])
+                        if name != missing_job
+                    ]
+                    return "\n".join(map(json.dumps, jobs))
+            self.fail(f"Unexpected API call: {args}")
+        return fake_gh, dispatched, ids
+
+    def test_all_seven_workflows_and_thirteen_contexts_required(self):
+        self.assertEqual(sync.VALIDATION, self.EXPECTED_VALIDATION)
+        self.assertEqual(sum(len(names) for names in sync.VALIDATION.values()), 13)
+        fake_gh, dispatched, ids = self.validation_fixture()
+        with patch.object(sync, "gh", side_effect=fake_gh):
+            sync.wait_for_validation("stage", "a"*40, timeout=0)
+        self.assertCountEqual(dispatched, ids.values())
+
+    def test_each_missing_or_failed_required_job_prevents_promotion(self):
+        for names in self.EXPECTED_VALIDATION.values():
+            for name in names:
+                for case in ("missing", "failed"):
+                    with self.subTest(job=name, case=case):
+                        fake_gh, _, _ = self.validation_fixture(
+                            missing_job=name if case == "missing" else None,
+                            failed_job=name if case == "failed" else None)
+                        def stage(*args):
+                            sync.wait_for_validation("stage", "a"*40, timeout=0)
+                            return "a"*40
+                        with (patch.object(sync, "gh", side_effect=fake_gh),
+                              patch.object(sync, "review_paths", return_value=[]),
+                              patch.object(sync, "stage", side_effect=stage),
+                              patch.object(sync, "publish") as publish):
+                            with self.assertRaises(RuntimeError):
+                                sync.route_candidate("b"*40, "c"*40, "a"*40, [], {})
+                            publish.assert_not_called()
+
+    def test_spoofed_supplemental_workflow_identity_cannot_satisfy_validation(self):
+        for workflow in ("update-core.yml", "wasm-profile-checks.yml", "windows-performance.yml"):
+            for field in ("metadata", "id", "path"):
+                with self.subTest(workflow=workflow, field=field):
+                    fake_gh, _, _ = self.validation_fixture(spoof_workflow=workflow, spoof_field=field)
+                    with patch.object(sync, "gh", side_effect=fake_gh):
+                        with self.assertRaises(RuntimeError):
+                            sync.wait_for_validation("stage", "a"*40, timeout=0)
+
     def test_paginated_open_review_detection_includes_later_pages(self):
         prs = [{"number": n, "state": "open", "head": {"ref": f"feature/{n}", "repo": {"full_name": sync.REPO}}} for n in range(1, 102)]
         prs.append({"number": 102, "state": "open", "head": {"ref": "upstream-review/main/late", "repo": {"full_name": sync.REPO}}})
