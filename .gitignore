@@ -105,6 +105,7 @@
 !scripts/*.ps1
 !scripts/*.py
 !scripts/*.sh
+!scripts/message-logger-retention.patch
 !scripts/mobile-colors.json
 !scripts/microcord/
 !scripts/microcord/*.sh

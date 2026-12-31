@@ -1,0 +1,798 @@
+diff --git a/message-logger/src/history.rs b/message-logger/src/history.rs
+index 212e163..97117fe 100644
+--- a/message-logger/src/history.rs
++++ b/message-logger/src/history.rs
+@@ -11,11 +11,66 @@ use sunbird::plugin::{
+ };
+ 
+ use super::*;
++use super::history_queue::{Journal, Kind, Retry};
+ 
+ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS history (
+    account TEXT NOT NULL, id TEXT NOT NULL, channel TEXT, at INTEGER NOT NULL,
+    deleted INTEGER NOT NULL, entry TEXT NOT NULL, PRIMARY KEY(account,id)
+ ) WITHOUT ROWID";
++const LEGACY_DONE: &str = "CREATE TABLE IF NOT EXISTS history_legacy_done (
++   name TEXT PRIMARY KEY
++) WITHOUT ROWID";
++const LEGACY_CHAT: &str = "CREATE TABLE IF NOT EXISTS history_legacy_chat (
++   account TEXT NOT NULL, channel TEXT NOT NULL, PRIMARY KEY(account,channel)
++) WITHOUT ROWID";
++const LEGACY_MESSAGE: &str = "CREATE TABLE IF NOT EXISTS history_legacy_message (
++   account TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(account,id)
++) WITHOUT ROWID";
++const LEGACY_PRUNE: &str = "CREATE TABLE IF NOT EXISTS history_legacy_prune (
++   id INTEGER PRIMARY KEY, at INTEGER NOT NULL
++)";
++
++fn purge_all() -> Vec<Statement> {
++   vec![
++      statement("DELETE FROM history", vec![]),
++      statement("DELETE FROM history_legacy_done", vec![]),
++      statement("DELETE FROM history_legacy_chat", vec![]),
++      statement("DELETE FROM history_legacy_message", vec![]),
++      statement("DELETE FROM history_legacy_prune", vec![]),
++      statement("INSERT INTO history_legacy_done(name) VALUES('*')", vec![]),
++   ]
++}
++
++fn purge_chat(account: u64, channel: u64) -> Vec<Statement> {
++   vec![
++      statement("DELETE FROM history WHERE account=? AND channel=?", vec![key(account), key(channel)]),
++      statement("INSERT OR IGNORE INTO history_legacy_chat(account,channel) SELECT ?,? WHERE NOT EXISTS(SELECT 1 FROM history_legacy_done WHERE name='*')", vec![key(account), key(channel)]),
++   ]
++}
++
++fn purge_message(account: u64, id: u64) -> Vec<Statement> {
++   vec![
++      statement("DELETE FROM history WHERE account=? AND id=?", vec![key(account), key(id)]),
++      statement("INSERT OR IGNORE INTO history_legacy_message(account,id) SELECT ?,? WHERE NOT EXISTS(SELECT 1 FROM history_legacy_done WHERE name='*')", vec![key(account), key(id)]),
++   ]
++}
++
++fn prune_before(oldest: u64) -> Vec<Statement> {
++   vec![
++      statement("DELETE FROM history WHERE at < ?", vec![number(oldest)]),
++      statement("INSERT INTO history_legacy_prune(id,at) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET at=max(at,excluded.at)", vec![number(oldest)]),
++   ]
++}
++
++fn weight(commands: &[Statement]) -> usize {
++   commands.iter().map(|command| command.sql.len().saturating_add(
++      command.args.iter().map(|value| match value {
++         Value::Text(text) => text.len(),
++         Value::Blob(bytes) => bytes.len(),
++         _ => 16,
++      }).sum::<usize>()
++   )).sum()
++}
+ 
+ fn number(n: u64) -> Value {
+    Value::Integer(i64::try_from(n).unwrap_or(i64::MAX))
+@@ -33,21 +88,38 @@ fn statement(sql: &str, args: Vec<Value>) -> Statement {
+    }
+ }
+ 
+-fn put(account: u64, id: u64, entry: &Entry, migrate: bool) -> Statement {
+-   let conflict = if migrate { "IGNORE" } else { "REPLACE" };
++fn entry_args(account: u64, id: u64, entry: &Entry) -> Vec<Value> {
++   vec![
++      key(account), key(id), entry.channel.map_or(Value::Null, key),
++      number(last_at(entry)), Value::Integer(i64::from(entry.deleted_at.is_some())),
++      Value::Text(entry.to_json()),
++   ]
++}
++
++fn put(account: u64, id: u64, entry: &Entry) -> Statement {
+    statement(
+-      &format!(
+-         "INSERT OR {conflict} INTO history(account,id,channel,at,deleted,entry) \
+-          VALUES(?,?,?,?,?,?)"
+-      ),
+-      vec![
+-         key(account),
+-         key(id),
+-         entry.channel.map_or(Value::Null, key),
+-         number(last_at(entry)),
+-         Value::Integer(i64::from(entry.deleted_at.is_some())),
+-         Value::Text(entry.to_json()),
+-      ],
++      "INSERT OR REPLACE INTO history(account,id,channel,at,deleted,entry) VALUES(?,?,?,?,?,?)",
++      entry_args(account, id, entry),
++   )
++}
++
++fn put_legacy(name: &str, account: u64, id: u64, entry: &Entry) -> Statement {
++   let mut args = entry_args(account, id, entry);
++   // Query all tombstones inside the import transaction, not a bounded query
++   // result that could silently omit older clear markers.
++   let channel = entry.channel.map_or(Value::Null, key);
++   args.extend([
++      Value::Text(name.to_owned()), key(account), key(id),
++      key(account), channel.clone(), channel, number(last_at(entry)),
++   ]);
++   statement(
++      "INSERT OR IGNORE INTO history(account,id,channel,at,deleted,entry)
++       SELECT ?,?,?,?,?,?
++       WHERE NOT EXISTS(SELECT 1 FROM history_legacy_done WHERE name='*' OR name=?)
++       AND NOT EXISTS(SELECT 1 FROM history_legacy_message WHERE account=? AND id=?)
++       AND NOT EXISTS(SELECT 1 FROM history_legacy_chat WHERE account=? AND (channel=? OR ? IS NULL))
++       AND NOT EXISTS(SELECT 1 FROM history_legacy_prune WHERE id=1 AND at>?)",
++      args,
+    )
+ }
+ 
+@@ -58,7 +130,18 @@ fn legacy_keys() -> impl Iterator<Item = (String, u64)> {
+    })
+ }
+ 
+-async fn migrate(name: &str, account: u64) -> Result<(), String> {
++async fn migrate(name: &str, account: u64, options: &Options) -> Result<(), String> {
++   // A legacy storage.delete has no durable acknowledgement. The marker in
++   // the same SQL transaction prevents a completed import or clear from
++   // resurrecting rows after a restart if write-behind did not finish.
++   let completed = database::query(
++      "SELECT name FROM history_legacy_done WHERE name=? OR name='*'".into(),
++      vec![Value::Text(name.to_owned())],
++   ).await?;
++   if !completed.rows.is_empty() {
++      storage::delete(name);
++      return Ok(());
++   }
+    let text = storage::get(name).ok_or("could not read saved history")?;
+    let list = json::Value::parse(&text)
+       .filter(|v| v.kind() == json::Kind::Array)
+@@ -88,10 +171,16 @@ async fn migrate(name: &str, account: u64) -> Result<(), String> {
+       {
+          return Err("incomplete saved history".into());
+       }
+-      writes.push(put(account, id, &entry, true));
++      if last_at(&entry) >= cutoff(options) {
++         writes.push(put_legacy(name, account, id, &entry));
++      }
+    }
+-   // A restart between commit and the JSON writer finishing can repeat this
+-   // import.
++   // The same transaction records completion before requesting JSON cleanup.
++   // This prevents a delayed JSON writer from undoing a later clear.
++   writes.push(statement(
++      "INSERT OR IGNORE INTO history_legacy_done(name) VALUES(?)",
++      vec![Value::Text(name.to_owned())],
++   ));
+    database::transaction(writes).await?;
+    storage::delete(name);
+    Ok(())
+@@ -100,6 +189,10 @@ async fn migrate(name: &str, account: u64) -> Result<(), String> {
+ pub(super) async fn init(options: &Options) -> Result<(), String> {
+    database::transaction(vec![
+       statement(SCHEMA, vec![]),
++      statement(LEGACY_DONE, vec![]),
++      statement(LEGACY_CHAT, vec![]),
++      statement(LEGACY_MESSAGE, vec![]),
++      statement(LEGACY_PRUNE, vec![]),
+       statement(
+          "CREATE INDEX IF NOT EXISTS history_age ON history(at)",
+          vec![],
+@@ -113,20 +206,14 @@ pub(super) async fn init(options: &Options) -> Result<(), String> {
+    ENABLED.set(options.keep_across_restarts);
+    if options.keep_across_restarts {
+       for (name, account) in legacy_keys() {
+-         if let Err(err) = migrate(&name, account).await {
+-            write(
+-               Level::Warn,
+-               &format!("History import failed, original retained: {err}"),
+-            );
++         if migrate(&name, account, options).await.is_err() {
++            write(Level::Warn, "History import failed, original retained");
+             toast("Some saved history could not be imported. The original was kept.");
+          }
+       }
+-      database::execute("DELETE FROM history WHERE at < ?".into(), vec![number(
+-         cutoff(options),
+-      )])
+-      .await?;
++      database::transaction(prune_before(cutoff(options))).await?;
+    } else {
+-      database::execute("DELETE FROM history".into(), vec![]).await?;
++      database::transaction(purge_all()).await?;
+       for (name, _) in legacy_keys() {
+          storage::delete(&name);
+       }
+@@ -136,12 +223,17 @@ pub(super) async fn init(options: &Options) -> Result<(), String> {
+ 
+ #[derive(Default)]
+ struct Pending {
+-   // A read requested by several decorations only needs to run once.
+-   reads:      HashSet<u64>,
+-   dirty:      HashSet<u64>,
+-   commands:   Vec<Statement>,
+-   running:    bool,
++   reads: HashSet<u64>,
++   dirty: HashSet<u64>,
++   journal: Journal<Vec<Statement>>,
++   running: bool,
+    generation: u64,
++   retry: Retry,
++   // An operation could not fit; refuse new history and reads until explicit
++   // resolution. Existing accepted privacy work still retries.
++   blocked: bool,
++   rejected: Vec<Kind>,
++   warned_optional: bool,
+ }
+ 
+ thread_local! {
+@@ -149,6 +241,40 @@ thread_local! {
+    static PENDING: RefCell<Pending> = RefCell::new(Pending::default());
+ }
+ 
++impl Pending {
++   fn append(&mut self, kind: Kind, commands: Vec<Statement>) -> bool {
++      let size = weight(&commands);
++      let accepted = self.journal.push(kind, commands, size);
++      if accepted {
++         self.rejected.retain(|prior| *prior != kind
++            && !matches!((kind, *prior), (Kind::Age(new), Kind::Age(old)) if new >= old));
++      } else {
++         if kind == Kind::Write {
++            if !self.warned_optional {
++               toast("Saved history queue is full. Some new history was not saved.");
++               self.warned_optional = true;
++            }
++         } else {
++            if !self.rejected.contains(&kind) {
++               if self.rejected.len() < 32 {
++                  self.rejected.push(kind);
++               } else {
++                  self.blocked = true;
++               }
++               toast("A saved-history deletion could not be queued. Saved history is paused; deletion has not completed. Retry the deletion or clear saved history.");
++            }
++         }
++      }
++      accepted
++   }
++   fn paused(&self) -> bool {
++      self.blocked || !self.rejected.is_empty()
++   }
++   fn can_read(&self, internal: bool) -> bool {
++      !self.paused() && !self.journal.blocked_read() && (internal || !self.retry.failed())
++   }
++}
++
+ fn queue(change: impl FnOnce(&mut Pending)) {
+    PENDING.with_borrow_mut(|pending| {
+       change(pending);
+@@ -160,41 +286,73 @@ fn queue(change: impl FnOnce(&mut Pending)) {
+ }
+ 
+ pub(super) fn changed(id: u64) {
+-   if ENABLED.get() {
++   if ENABLED.get() && !PENDING.with_borrow(Pending::paused) {
+       queue(|pending| {
+-         pending.dirty.insert(id);
++         if pending.dirty.len() < LIMIT || pending.dirty.contains(&id) {
++            pending.dirty.insert(id);
++         } else {
++            pending.blocked = true;
++            toast("Saved history queue is full. Persistence is paused; some changes were not saved. Clear saved history to resolve.");
++         }
+       });
+    }
+ }
+ 
+ pub(super) fn request(id: u64) {
+-   if ENABLED.get() && STATE.with_borrow(|s| s.account.is_some() && !s.checked.contains(&id)) {
++   if ENABLED.get()
++      && PENDING.with_borrow(|p| p.can_read(false) && p.reads.len() < LIMIT && !p.reads.contains(&id))
++      && STATE.with_borrow(|s| s.account.is_some() && !s.checked.contains(&id))
++   {
+       queue(|pending| {
+          pending.reads.insert(id);
+       });
+    }
+ }
+ 
++pub(super) fn forget(id: u64) -> bool {
++   if !ENABLED.get() { return true; }
++   let Some(account) = STATE.with_borrow(|s| s.account) else {
++      toast("No active account; saved history was not cleared");
++      return false;
++   };
++   let mut accepted = false;
++   queue(|pending| {
++         pending.generation = pending.generation.wrapping_add(1);
++      accepted = pending.append(Kind::Forget(account, id), purge_message(account, id));
++      if accepted {
++         pending.dirty.remove(&id);
++         pending.reads.remove(&id);
++      }
++   });
++   if accepted {
++      STATE.with_borrow_mut(|s| { s.checked.insert(id); });
++   }
++   accepted
++}
++
+ fn collect(pending: &mut Pending) {
+-   if pending.dirty.is_empty() {
++   if pending.dirty.is_empty() || pending.paused() {
+       return;
+    }
+    let options = Options::load();
+    let oldest = cutoff(&options);
+    STATE.with_borrow(|state| {
+       let Some(account) = state.account else { return };
+-      for id in pending.dirty.drain() {
++      let ids = std::mem::take(&mut pending.dirty);
++      for id in ids {
+          if let Some(entry) = state.seen.get(&id).filter(|entry| {
+             has_history(entry)
+                && last_at(entry) >= oldest
+                && !excluded_entry(&options, entry, state.account)
+          }) {
+-            pending.commands.push(put(account, id, entry, false));
++            if !pending.paused() {
++               pending.append(Kind::Write, vec![put(account, id, entry)]);
++            }
+          } else {
+-            pending.commands.push(statement(
++            pending.append(Kind::Message(account, id), vec![statement(
+                "DELETE FROM history WHERE account=? AND id=?",
+                vec![key(account), key(id)],
+-            ));
++            )]);
+          }
+       }
+    });
+@@ -203,51 +361,64 @@ fn collect(pending: &mut Pending) {
+ pub(super) fn switch_account() {
+    PENDING.with_borrow_mut(|pending| {
+       collect(pending);
++      // Dirty IDs left while blocked must never be interpreted as belonging
++      // to the next account. Accepted commands carry their original account IDs.
++      pending.dirty.clear();
+       pending.reads.clear();
+-      pending.generation += 1;
++      pending.generation = pending.generation.wrapping_add(1);
+    });
+ }
+ 
+ pub(super) fn clear() {
+    queue(|pending| {
+-      pending.generation += 1;
++      pending.generation = pending.generation.wrapping_add(1);
+       pending.dirty.clear();
+       pending.reads.clear();
+-      pending.commands.clear();
+-      pending
+-         .commands
+-         .push(statement("DELETE FROM history", vec![]));
++      pending.blocked = false;
++      pending.rejected.clear();
++      pending.warned_optional = false;
++      let commands = purge_all();
++      let size = weight(&commands);
++      pending.journal.clear(commands, size);
+    });
+    for (name, _) in legacy_keys() {
+       storage::delete(&name);
+    }
+ }
+ 
+-pub(super) fn clear_chat(channel: u64) {
+-   if ENABLED.get()
+-      && let Some(account) = STATE.with_borrow(|s| s.account)
+-   {
+-      queue(|pending| {
+-         pending.generation += 1;
+-         collect(pending);
+-         pending.commands.push(statement(
+-            "DELETE FROM history WHERE account=? AND channel=?",
+-            vec![key(account), key(channel)],
+-         ));
+-      });
++pub(super) fn clear_chat(channel: u64) -> bool {
++   if !ENABLED.get() {
++      return true;
+    }
++   let Some(account) = STATE.with_borrow(|s| s.account) else {
++      toast("No active account; saved history was not cleared");
++      return false;
++   };
++   let mut accepted = false;
++   queue(|pending| {
++      pending.generation = pending.generation.wrapping_add(1);
++      collect(pending);
++      accepted = pending.append(Kind::Chat(account, channel), purge_chat(account, channel));
++      if accepted {
++         // While paused, discard queued dirty IDs in the cleared chat. They
++         // must not recreate that chat if persistence is resumed.
++         STATE.with_borrow(|state| {
++            pending.dirty.retain(|id| state.seen.get(id).is_some_and(|e| e.channel != Some(channel)));
++         });
++      }
++   });
++   accepted
+ }
+ 
+ pub(super) fn enabled(on: bool) {
+    ENABLED.set(on);
+    if on {
+       queue(|pending| {
++         if pending.paused() { return; }
++         let room = LIMIT.saturating_sub(pending.dirty.len());
+          STATE.with_borrow(|s| {
+             pending.dirty.extend(
+-               s.seen
+-                  .iter()
+-                  .filter(|(_, e)| has_history(e))
+-                  .map(|(&id, _)| id),
++               s.seen.iter().filter(|(_, e)| has_history(e)).map(|(&id, _)| id).take(room),
+             )
+          });
+       });
+@@ -260,11 +431,7 @@ pub(super) fn prune() {
+    let oldest = cutoff(&Options::load());
+    if ENABLED.get() && oldest > 0 {
+       queue(|pending| {
+-         pending
+-            .commands
+-            .push(statement("DELETE FROM history WHERE at < ?", vec![number(
+-               oldest,
+-            )]));
++         pending.append(Kind::Age(oldest), prune_before(oldest));
+       });
+    }
+ }
+@@ -322,14 +489,17 @@ fn restore(id: u64, mut row: Entry, options: &Options) -> bool {
+    })
+ }
+ 
+-async fn read(account: u64, sql: String, args: Vec<Value>) -> Result<(), String> {
++async fn read(account: u64, sql: String, args: Vec<Value>, internal: bool) -> Result<bool, String> {
++   if !ENABLED.get() || !PENDING.with_borrow(|p| p.can_read(internal)) {
++      return Ok(false);
++   }
+    let generation = PENDING.with_borrow(|p| p.generation);
+    let found = database::query(sql, args).await?;
+    if !ENABLED.get()
+-      || PENDING.with_borrow(|p| p.generation != generation)
++      || PENDING.with_borrow(|p| p.generation != generation || !p.can_read(internal))
+       || STATE.with_borrow(|s| s.account != Some(account))
+    {
+-      return Ok(());
++      return Ok(false);
+    }
+    let options = Options::load();
+    let mut changed = false;
+@@ -344,7 +514,7 @@ async fn read(account: u64, sql: String, args: Vec<Value>) -> Result<(), String>
+    if changed {
+       redraw(None);
+    }
+-   Ok(())
++   Ok(true)
+ }
+ 
+ pub(super) async fn load_one(id: u64) {
+@@ -352,8 +522,8 @@ pub(super) async fn load_one(id: u64) {
+       && let Some(account) = STATE.with_borrow(|s| s.account.filter(|_| !s.checked.contains(&id)))
+    {
+       let sql = "SELECT id,entry FROM history WHERE account=? AND id=?";
+-      if let Err(err) = read(account, sql.into(), vec![key(account), key(id)]).await {
+-         write(Level::Warn, &format!("loading edits: {err}"));
++      if read(account, sql.into(), vec![key(account), key(id)], false).await.is_err() {
++         write(Level::Warn, "loading saved edits failed");
+       }
+    }
+ }
+@@ -364,26 +534,31 @@ pub(super) async fn deleted(channel: u64, low: Option<u64>, high: Option<u64>) {
+    {
+       let sql = "SELECT id,entry FROM history WHERE account=? AND channel=? AND deleted=1
+                  AND id>? AND id<? ORDER BY id DESC LIMIT 100";
+-      if let Err(err) = read(account, sql.into(), vec![
++      if read(account, sql.into(), vec![
+          key(account),
+          key(channel),
+          key(low.unwrap_or(0)),
+          key(high.unwrap_or(u64::MAX)),
+-      ])
+-      .await
++      ], false)
++      .await.is_err()
+       {
+-         write(Level::Warn, &format!("loading deleted messages: {err}"));
++         write(Level::Warn, "loading saved deleted messages failed");
+       }
+    }
+ }
+ 
+ async fn drain() -> Result<(), String> {
+    loop {
+-      let batch = PENDING.with_borrow_mut(|p| std::mem::take(&mut p.commands));
+-      if !batch.is_empty() {
+-         database::transaction(batch).await?;
++      let batch = PENDING.with_borrow(|p| p.journal.begin());
++      if let Some((ticket, groups)) = batch {
++         // Keep originals in the journal until the host reports SQLite commit.
++         database::transaction(groups.into_iter().flatten().collect()).await?;
++         PENDING.with_borrow_mut(|p| p.journal.commit(ticket));
+          continue;
+       }
++      if PENDING.with_borrow(|p| p.paused()) {
++         break;
++      }
+       let Some(account) = STATE.with_borrow(|s| s.account) else {
+          break;
+       };
+@@ -401,7 +576,7 @@ async fn drain() -> Result<(), String> {
+       });
+       if ids.is_empty() {
+          PENDING.with_borrow_mut(collect);
+-         if PENDING.with_borrow(|p| p.commands.is_empty()) {
++         if PENDING.with_borrow(|p| p.journal.is_empty()) {
+             break;
+          }
+          continue;
+@@ -410,8 +585,8 @@ async fn drain() -> Result<(), String> {
+       let sql = format!("SELECT id,entry FROM history WHERE account=? AND id IN ({marks})");
+       let mut args = vec![key(account)];
+       args.extend(ids.iter().copied().map(key));
+-      read(account, sql, args).await?;
+-      if PENDING.with_borrow(|p| generation == p.generation) {
++      let read = read(account, sql, args, true).await?;
++      if read && PENDING.with_borrow(|p| generation == p.generation) {
+          STATE.with_borrow_mut(|state| {
+             if state.checked.len() >= LIMIT {
+                state.checked.retain(|id| state.seen.contains_key(id));
+@@ -424,9 +599,21 @@ async fn drain() -> Result<(), String> {
+ }
+ 
+ pub(super) async fn flush() {
+-   if let Err(err) = drain().await {
+-      write(Level::Warn, &format!("message history: {err}"));
+-      toast("Could not update message history");
++   if drain().await.is_err() {
++      let (first, delay) = PENDING.with_borrow_mut(|p| p.retry.fail());
++      if first {
++         write(Level::Warn, "Saved history transaction failed; will retry");
++         toast("Saved history could not be updated or erased yet. Retrying; disk history is unavailable until recovery.");
++      }
++      // Keep running=true throughout backoff. New changes queue behind the
++      // failed transaction rather than spawning concurrent writers.
++      sleep(delay).await;
++      defer(Hook::Persist.into(), 0);
++   } else {
++      PENDING.with_borrow_mut(|p| {
++         p.retry.reset();
++         p.warned_optional = false;
++         p.running = false;
++      });
+    }
+-   PENDING.with_borrow_mut(|p| p.running = false);
+ }
+diff --git a/message-logger/src/history_queue.rs b/message-logger/src/history_queue.rs
+new file mode 100644
+index 0000000..1a40c03
+--- /dev/null
++++ b/message-logger/src/history_queue.rs
+@@ -0,0 +1,180 @@
++//! SPDX-License-Identifier: EUPL-1.2
++//! Retention journal: keep accepted operations until the atomic transaction commits.
++
++use std::collections::VecDeque;
++
++const MAX_JOBS: usize = 512;
++const MAX_OPTIONAL: usize = 256;
++const MAX_BYTES: usize = 8 * 1024 * 1024;
++const MAX_OPTIONAL_BYTES: usize = MAX_BYTES / 2;
++const BATCH: usize = 16;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum Kind {
++   Write,
++   Message(u64, u64),
++   Forget(u64, u64),
++   Chat(u64, u64),
++   Age(u64),
++   All,
++}
++impl Kind {
++   fn privacy(self) -> bool { self != Self::Write }
++}
++struct Job<T> {
++   kind: Kind,
++   value: T,
++   bytes: usize,
++}
++#[derive(Clone, Copy)]
++pub(crate) struct Ticket {
++   epoch: u64,
++   count: usize,
++}
++pub(crate) struct Journal<T> {
++   jobs: VecDeque<Job<T>>,
++   bytes: usize,
++   epoch: u64,
++}
++impl<T> Default for Journal<T> {
++   fn default() -> Self {
++      Self { jobs: VecDeque::new(), bytes: 0, epoch: 0 }
++   }
++}
++impl<T: Clone> Journal<T> {
++   /// Adjacent equal deletes commute. Never deduplicate across a write.
++   pub(crate) fn push(&mut self, kind: Kind, value: T, bytes: usize) -> bool {
++      if kind.privacy() && self.jobs.back().is_some_and(|job| job.kind == kind) {
++         return true;
++      }
++      let size = self.bytes.saturating_add(bytes);
++      if self.jobs.len() >= MAX_JOBS || size > MAX_BYTES
++         || (!kind.privacy() && (self.jobs.len() >= MAX_OPTIONAL || size > MAX_OPTIONAL_BYTES)) {
++         return false;
++      }
++      self.bytes = size;
++      self.jobs.push_back(Job { kind, value, bytes });
++      true
++   }
++
++   /// Only an explicit global clear supersedes all other queued work.
++   pub(crate) fn clear(&mut self, value: T, bytes: usize) {
++      self.epoch = self.epoch.wrapping_add(1);
++      self.jobs.clear();
++      self.jobs.push_back(Job { kind: Kind::All, value, bytes });
++      self.bytes = bytes;
++   }
++
++   pub(crate) fn blocked_read(&self) -> bool {
++      self.jobs.iter().any(|job| job.kind.privacy())
++   }
++
++   pub(crate) fn is_empty(&self) -> bool { self.jobs.is_empty() }
++
++   /// The originals stay in memory while SQL runs. Failure changes nothing.
++   /// Each group must remain atomic, including legacy tombstones.
++   pub(crate) fn begin(&self) -> Option<(Ticket, Vec<T>)> {
++      let values = self.jobs.iter().take(BATCH).map(|job| job.value.clone()).collect::<Vec<_>>();
++      (!values.is_empty()).then(|| (Ticket { epoch: self.epoch, count: values.len() }, values))
++   }
++
++   pub(crate) fn commit(&mut self, ticket: Ticket) {
++      if ticket.epoch == self.epoch {
++         for _ in 0..ticket.count {
++            if let Some(job) = self.jobs.pop_front() {
++               self.bytes -= job.bytes;
++            }
++         }
++      }
++   }
++}
++
++#[derive(Default)]
++pub(crate) struct Retry { delay: u32 }
++impl Retry {
++   pub(crate) fn fail(&mut self) -> (bool, u32) {
++      let first = self.delay == 0;
++      self.delay = if first { 1_000 } else { (self.delay * 2).min(60_000) };
++      (first, self.delay)
++   }
++   pub(crate) fn reset(&mut self) { self.delay = 0; }
++   pub(crate) fn failed(&self) -> bool { self.delay != 0 }
++}
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++   #[test]
++   fn failed_batch_is_retried_before_new_work_and_preserves_deletes() {
++      let mut q = Journal::default();
++      assert!(q.push(Kind::Write, "write", 1));
++      assert!(q.push(Kind::Chat(1, 2), "delete chat", 1));
++      let (_, sent) = q.begin().unwrap();
++      assert_eq!(sent, ["write", "delete chat"]);
++      assert!(q.blocked_read());
++      assert!(q.push(Kind::Write, "new write", 1));
++      let (ticket, sent) = q.begin().unwrap();
++      assert_eq!(sent, ["write", "delete chat", "new write"]);
++      q.commit(ticket);
++      assert!(q.is_empty());
++      assert!(!q.blocked_read());
++   }
++   #[test]
++   fn clear_supersedes_inflight_batch_even_if_old_transaction_commits() {
++      let mut q = Journal::default();
++      q.push(Kind::Write, "old account write", 1);
++      let (old, _) = q.begin().unwrap();
++      q.clear("delete all and tombstone", 1);
++      q.push(Kind::Write, "new write", 1);
++      q.commit(old);
++      let (ticket, sent) = q.begin().unwrap();
++      assert_eq!(sent, ["delete all and tombstone", "new write"]);
++      q.commit(ticket);
++      assert!(q.is_empty());
++   }
++   #[test]
++   fn account_switch_and_chat_clear_keep_old_order() {
++      let mut q = Journal::default();
++      q.push(Kind::Forget(1, 2), "delete old account", 1);
++      assert!(q.push(Kind::Message(1, 3), "delete old account row", 1));
++      let (_, _) = q.begin().unwrap(); // failure
++      q.push(Kind::Chat(2, 3), "delete new account chat", 1);
++      q.push(Kind::Write, "new account write", 1);
++      assert_eq!(q.begin().unwrap().1, ["delete old account", "delete old account row", "delete new account chat", "new account write"]);
++   }
++   #[test]
++   fn reserves_deletion_capacity_and_never_deduplicates_across_write() {
++      let mut q = Journal::default();
++      for _ in 0..MAX_OPTIONAL { assert!(q.push(Kind::Write, 1, 1)); }
++      assert!(!q.push(Kind::Write, 2, 1));
++      assert!(q.push(Kind::Chat(1,2), 3, 1));
++      assert!(q.push(Kind::Chat(1,2), 3, 1));
++      assert_eq!(q.jobs.len(), MAX_OPTIONAL+1);
++      let mut q = Journal::default();
++      q.push(Kind::Chat(1,2), 1, 1);
++      q.push(Kind::Write, 2, 1);
++      q.push(Kind::Chat(1,2), 3, 1);
++      assert_eq!(q.begin().unwrap().1, [1,2,3]);
++   }
++   #[test]
++   fn bytes_bounded_and_global_clear_always_fits() {
++      let mut q = Journal::default();
++      assert!(!q.push(Kind::Write, 0, MAX_OPTIONAL_BYTES+1));
++      assert!(q.push(Kind::Write, 1, MAX_OPTIONAL_BYTES));
++      assert!(!q.push(Kind::Write, 2, 1));
++      assert!(q.push(Kind::Age(1), 3, 1));
++      q.clear(4, 1);
++      assert_eq!(q.begin().unwrap().1, [4]);
++   }
++   #[test]
++   fn retry_backoff_is_bounded_and_resets_after_success() {
++      let mut retry = Retry::default();
++      assert_eq!(retry.fail(), (true, 1_000));
++      assert_eq!(retry.fail(), (false, 2_000));
++      for _ in 0..100 { retry.fail(); }
++      assert_eq!(retry.fail(), (false, 60_000));
++      assert!(retry.failed());
++      retry.reset();
++      assert_eq!(retry.fail(), (true, 1_000));
++   }
++}
+diff --git a/message-logger/src/lib.rs b/message-logger/src/lib.rs
+index 08795a4..fd0f4ca 100644
+--- a/message-logger/src/lib.rs
++++ b/message-logger/src/lib.rs
+@@ -1,6 +1,7 @@
+ /// Plain text for hosts that cannot draw Discord markup themselves.
+ mod markup;
+ mod history;
++mod history_queue;
+ 
+ use std::{
+    cell::{
+@@ -1319,8 +1320,10 @@ fn forget(id: u64) -> Forgotten {
+ }
+ 
+ fn remove(id: u64) {
+-   if !matches!(forget(id), Forgotten::Nothing) {
+-      history::changed(id);
++   if STATE.with_borrow(|state| state.seen.get(&id).is_some_and(has_history))
++      && history::forget(id)
++   {
++      forget(id);
+    }
+ }
+ 
+@@ -2214,11 +2217,12 @@ impl Plugin for MessageLogger {
+       if tag != Hook::ClearChat {
+          return;
+       }
+-      if let Some(channel) = chat_of(target, id) {
++      if let Some(channel) = chat_of(target, id)
++         && history::clear_chat(channel)
++      {
+          for id in logged_in(Some(channel)) {
+             forget(id);
+          }
+-         history::clear_chat(channel);
+       }
+    }
+ }
