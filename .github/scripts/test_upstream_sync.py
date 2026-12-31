@@ -151,7 +151,10 @@ class GitTests(unittest.TestCase):
         self.git("checkout", "-q", "main")
 
     def git(self, *args):
-        return subprocess.check_output(["git", *args], text=True).strip()
+        # Fixture setup must not inherit a hosted runner's global LFS,
+        # filters or other Git configuration. Local fixture config remains
+        # active so negative tests can exercise it.
+        return subprocess.check_output(["git", *args], text=True, env=sync.command_env()).strip()
 
     def write(self, filename, text):
         p = Path(filename)
@@ -170,9 +173,13 @@ class GitTests(unittest.TestCase):
         self.git("checkout", "-q", "upstream")
         self.write(".gitattributes", "*.fixture filter=lfs")
         self.write("sample.fixture", "raw fixture bytes")
+        pointer = "version https://git-lfs.github.com/spec/v1\noid sha256:" + "0"*64 + "\nsize 0\n"
+        self.write("pointer.fixture", pointer)
         self.git("add", ".")
         self.git("commit", "-qm", "add attributes and fixture")
         source = self.git("rev-parse", "HEAD")
+        self.assertEqual(self.git("show", f"{source}:sample.fixture"), "raw fixture bytes")
+        self.assertEqual(self.git("show", f"{source}:pointer.fixture"), pointer.strip())
         self.git("checkout", "-q", "main")
         self.git("config", "filter.lfs.smudge", "false")
         self.git("config", "filter.lfs.clean", "false")
@@ -181,6 +188,7 @@ class GitTests(unittest.TestCase):
         candidate, conflicts = sync.prepare_merge(self.base, source)
         self.assertFalse(conflicts)
         self.assertEqual(Path("sample.fixture").read_text(), "raw fixture bytes")
+        self.assertEqual(Path("pointer.fixture").read_text(), pointer)
         self.assertEqual(sync.review_paths(self.base, source, candidate), [".gitattributes"])
 
     def test_hooks_disabled_on_merge_and_authenticated_push(self):
