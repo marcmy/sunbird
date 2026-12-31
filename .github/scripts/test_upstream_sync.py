@@ -4,6 +4,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import upstream_sync as sync
 
@@ -89,6 +90,41 @@ class GitTests(unittest.TestCase):
         pr = sync.conflict_candidate(base, source)
         self.assertEqual(self.git("rev-parse", f"{pr}^"), source)
         self.assertEqual(self.git("show", f"{pr}:.github/workflows/ci.yml"), "fork workflow")
+
+    def test_stage_resume_uses_existing_validated_commit(self):
+        remote = Path(self.tmp.name) / "stage.git"
+        self.git("init", "--bare", "-q", str(remote))
+        self.git("remote", "add", "origin", str(remote))
+        candidate, _ = sync.prepare_merge(self.base, self.source)
+        env = dict(os.environ)
+        with patch.object(sync, "wait_for_validation") as wait:
+            staged = sync.stage(candidate, self.base, self.source, env)
+            self.assertEqual(staged, candidate)
+            self.assertEqual(wait.call_args.args[1], candidate)
+        # Same parents/tree, newly constructed merge commit with another date.
+        second = self.git("commit-tree", candidate+"^{tree}", "-p", self.base,
+                          "-p", self.source, "-m", "Recreated candidate")
+        self.assertNotEqual(candidate, second)
+        with patch.object(sync, "wait_for_validation") as wait:
+            staged = sync.stage(second, self.base, self.source, env)
+            self.assertEqual(staged, candidate)
+            self.assertEqual(wait.call_args.args[1], candidate)
+
+    def test_stage_mutation_stops_before_promotion(self):
+        remote = Path(self.tmp.name) / "stage.git"
+        self.git("init", "--bare", "-q", str(remote))
+        self.git("remote", "add", "origin", str(remote))
+        candidate, _ = sync.prepare_merge(self.base, self.source)
+        self.git("push", "-q", "origin", f"{self.base}:refs/heads/main")
+        def mutate(branch, sha):
+            self.write("untrusted", "changed stage")
+            self.git("add", "untrusted")
+            self.git("commit", "-qm", "changed stage")
+            self.git("push", "-q", "origin", f"HEAD:refs/heads/{branch}")
+        with patch.object(sync, "wait_for_validation", side_effect=mutate):
+            with self.assertRaisesRegex(RuntimeError, "Validation ref changed"):
+                sync.stage(candidate, self.base, self.source, dict(os.environ))
+        self.assertEqual(sync.remote_tip("refs/heads/main"), self.base)
 
     def test_no_force_promotion_and_changed_base_rejected(self):
         remote = Path(self.tmp.name) / "remote.git"
