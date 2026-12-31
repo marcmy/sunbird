@@ -20,7 +20,11 @@ set -eu
 
 out=${1:?usage: $0 <out> [<release>...]}
 shift
-repo=${GITHUB_REPOSITORY:-sunbird-tools/sunbird}
+# LOADERS_REPO overrides where the old loaders come from. A fork serves its
+# own channels but never re-releases the old Discord builds' loaders, so its
+# deploy points this at upstream; upstream itself leaves it unset and reads
+# its own releases (GITHUB_REPOSITORY).
+repo=${LOADERS_REPO:-${GITHUB_REPOSITORY:-sunbird-tools/sunbird}}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 for release in "$@"; do
