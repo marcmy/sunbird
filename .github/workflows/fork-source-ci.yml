@@ -1,0 +1,35 @@
+name: Fork source CI
+on:
+  push:
+    branches:
+      - main
+      - 'sync/validated/**'
+      - 'upstream-conflict/main/**'
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  source:
+    name: Source checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify exact checked-out commit
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - name: Check host workspace compilation
+        run: nix develop --no-update-lock-file .#source-ci --command cargo check --locked --workspace --all-targets
+      - name: Run standalone library unit tests (no Discord process)
+        run: nix develop --no-update-lock-file .#source-ci --command cargo test --locked --lib -p phoenix-icon -p phoenix-wire -p phoenix-themes -p sunbird-sdk-macros
+      - name: Verify plugin manifest and lock consistency
+        run: nix develop --no-update-lock-file .#source-ci --command cargo metadata --locked --manifest-path plugins/Cargo.toml --format-version 1 >/dev/null
+      - name: Ensure checks did not rewrite lockfiles
+        run: git diff --exit-code -- Cargo.lock plugins/Cargo.lock flake.lock frida/package-lock.json

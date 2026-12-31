@@ -1,0 +1,62 @@
+name: Fork security
+on:
+  push:
+    branches:
+      - main
+      - 'sync/validated/**'
+      - 'upstream-conflict/main/**'
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  dependencies:
+    name: Dependency audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify exact checked-out commit
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - uses: actions/setup-node@ccf151e3ba8038c300f83b40c8fd1e94f9c5ce3d # v7
+        with:
+          node-version: '26'
+          package-manager-cache: false
+      - name: Audit Rust workspace
+        run: nix shell --no-update-lock-file --inputs-from . nixpkgs#cargo-audit --command cargo-audit audit --file Cargo.lock
+      - name: Audit plugin workspace
+        if: ${{ !cancelled() }}
+        run: nix shell --no-update-lock-file --inputs-from . nixpkgs#cargo-audit --command cargo-audit audit --file plugins/Cargo.lock
+      - name: Audit JavaScript lockfile (no install scripts)
+        if: ${{ !cancelled() }}
+        working-directory: frida
+        run: npm audit --package-lock-only --ignore-scripts --audit-level=moderate
+  supply-chain:
+    name: Workflow and secret scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify exact checked-out commit
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - name: Validate workflow syntax
+        run: nix shell --no-update-lock-file --inputs-from . nixpkgs#actionlint --command actionlint
+      - name: Audit workflow supply chain
+        if: ${{ !cancelled() }}
+        run: nix shell --no-update-lock-file --inputs-from . nixpkgs#zizmor --command zizmor --offline .github/workflows
+      - name: Detect secrets in checked-out source (redacted)
+        if: ${{ !cancelled() }}
+        run: nix shell --no-update-lock-file --inputs-from . nixpkgs#gitleaks --command gitleaks dir --redact --no-banner .
+      - name: Verify locked Nix inputs
+        if: ${{ !cancelled() }}
+        run: nix flake metadata --no-update-lock-file --json >/dev/null

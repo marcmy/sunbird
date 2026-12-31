@@ -101,6 +101,14 @@
             ];
         in
         {
+          # Fork CI compiles source without pulling the Android SDK or launching a client.
+          source-ci = pkgs.mkShell {
+            packages = [
+              (with fenix.packages.${system}; combine [ latest.cargo latest.rustc latest.rust-src ])
+              pkgs.llvmPackages.clang
+            ];
+            LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
+          };
           default = pkgs.mkShell {
             packages = [
               toolchain
