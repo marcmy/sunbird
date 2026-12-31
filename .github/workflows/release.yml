@@ -1,15 +1,17 @@
 name: release
 # The fork's packaging entry point, standing in for upstream's Circus release
 # effect (nix/publish.nu + nix/release.nix): it builds the Windows launcher
-# and loader, the site archive the updater and launcher read, and attaches
-# both to a GitHub release, then starts deploy-site.yml so the channels come
-# up on the fork's Pages. update.rs and the launcher fetch from
+# and loader and the site archive the updater and launcher read, attaches them
+# to a GitHub release, then starts deploy-site.yml so the channels come up on
+# the fork's Pages. update.rs and the launcher fetch from
 # https://marcmy.github.io/sunbird/ and this repository's releases.
 #
 # Run it from the Actions tab (the tag defaults to the workspace version), or
-# push a `v*` tag. Mobile loaders and the site's web UI assets ride along
-# where the runners can build them; the Android and desktop Linux loaders are
-# built here, and the iOS loader still needs a macOS run.
+# push a `v*` tag. A pull request that changes the packaging builds everything
+# and publishes nothing.
+#
+# It ships Windows x64 and Android. The desktop Linux, Windows arm64, macOS and
+# iOS loaders are only built by nix/release.nix.
 #
 # Pages must serve from GitHub Actions on this repository (Settings -> Pages
 # -> Build and deployment -> Source: GitHub Actions) before deploy-site.yml
@@ -25,43 +27,53 @@ on:
         type: string
   push:
     tags: ['v*']
+  pull_request:
+    paths:
+      - '.github/workflows/release.yml'
+      - 'scripts/site.nu'
+      - 'scripts/old-loaders.sh'
+      - 'web/tools/bundle-plugins.ts'
 permissions:
-  contents: write
-  actions: write
+  contents: read
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   windows:
     name: Windows launcher and loader
     runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: '0'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install the stable toolchain
-        shell: bash
+      # As fork-source-ci.yml's Windows job: bindgen needs the runner's LLVM.
+      - name: Rust toolchain and LLVM
+        shell: pwsh
         run: |
-          rustup toolchain install stable
-          rustup default stable
-          rustup show active-toolchain
-      # The loader's bindgen and the runtime need a full LLVM, as the fork's
-      # Windows jobs give them.
-      - name: Install LLVM for bindgen
-        shell: bash
-        run: |
-          curl -fsSL -o "$RUNNER_TEMP/llvm.msi" https://github.com/llvm/llvm-project/releases/download/llvmorg-21.1.8/LLVM-21.1.8-win64.exe
-          msiexec /i "$RUNNER_TEMP/llvm.msi" /quiet ADD_LOCAL=1
-          echo "$PROGRAMFILES\\LLVM\\bin" >> "$GITHUB_PATH"
-          echo "LIBCLANG_PATH=$PROGRAMFILES\\LLVM\\bin" >> "$GITHUB_ENV"
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
+          rustup override set stable-x86_64-pc-windows-msvc
+          rustc --version
+          $llvm = "C:\Program Files\LLVM\bin"
+          if (!(Test-Path "$llvm\clang-cl.exe")) { throw "LLVM clang-cl unavailable" }
+          $llvm | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          "LIBCLANG_PATH=$llvm" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       # The launcher's URL tests pin where updates come from.
       - name: Test the launcher
         run: cargo test --locked -p phoenix-inject
       - name: Build the launcher and loader
-        run: cargo build --locked --release -p phoenix-loader -p phoenix-inject
+        env:
+          # As nix/cargo.nix's crtStatic, so neither needs the Visual C++ runtime installed.
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --locked --release --target x86_64-pc-windows-msvc -p phoenix-loader -p phoenix-inject
       - name: Name the release assets
         shell: bash
         run: |
           mkdir -p assets
-          cp target/release/phoenix.dll assets/phoenix-windows-x86_64.dll
-          cp target/release/phoenix-inject.exe assets/sunbird-windows-x86_64.exe
+          cp target/x86_64-pc-windows-msvc/release/phoenix.dll assets/phoenix-windows-x86_64.dll
+          cp target/x86_64-pc-windows-msvc/release/phoenix-inject.exe assets/sunbird-windows-x86_64.exe
           ls -l assets
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -73,86 +85,52 @@ jobs:
     name: Site archive
     runs-on: ubuntu-latest
     needs: windows
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba805825da76410c181273ba90b1 # v7
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '26'
-      - name: Install the stable toolchain
-        run: |
-          rustup toolchain install stable
-          rustup default stable
-          rustup target add wasm32-unknown-unknown
-          rustup show active-toolchain
-      - name: Install the packers
-        run: |
-          npm install -g esbuild
-          # The version bundle-plugins.ts and site.nu expect: the CLI must
-          # match the wasm-bindgen in Cargo.lock.
-          cargo install wasm-bindgen-cli --version 0.2.130 --locked
-          cargo install cargo-ndk --locked
+          package-manager-cache: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: windows
           path: assets
-      - name: Build the Android loaders
-        # As scripts/site.nu does inside nix develop: the loader per ABI plus
-        # the libshadowhook_nothing probe version.json's sizes are checked
-        # against, and bundle-plugins.ts writes version.json only once the
-        # arm64 loader is beside the other plugins.
-        run: |
-          sysroot="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
-          for abi in "arm64-v8a aarch64-linux-android arm64" "armeabi-v7a armv7-linux-androideabi armv7"; do
-            set -- $abi
-            cargo clean --release --target "$2" -p sunhook-sys
-            BINDGEN_EXTRA_CLANG_ARGS_"$2"="--target=$2(28) --sysroot=$sysroot" \
-              cargo ndk -t "$1" -P 28 --link-builtins build --release -p phoenix-loader
-            cp "target/$2/release/libphoenix.so" "web/plugins/libphoenix-android-$3.so"
-            cp "target/$2/release/libshadowhook_nothing.so" "web/plugins/libshadowhook_nothing-$3.so"
-          done
-      - name: Copy the committed site plugins and scripts
-        # What nix/release.nix's natives copy into web/plugins, so
-        # version.json lists the launchers and install scripts the site
-        # serves at plugins/.
+      # The flake's shell has the NDK, the Rust targets, esbuild and the
+      # wasm-bindgen that upstream builds these with.
+      - name: Build the Android loaders and the web patcher
+        run: nix develop --no-update-lock-file --command nu scripts/site.nu web
+      # What nix/release.nix's natives put beside the plugins, so version.json
+      # lists the loaders and launchers with their checksums.
+      - name: Add the Windows files and the launcher scripts
         run: |
           cp scripts/install-discord.sh scripts/sunbird-linux.sh scripts/sunbird-macos.sh web/plugins/
-          # The Windows loader and launcher the site serves at plugins/, and
-          # what bundle-plugins.ts lists in version.json's loader_crcs and
-          # launcher_crcs. The Windows job built both into assets/.
-          cp assets/phoenix-windows-x86_64.dll web/plugins/
-          cp assets/sunbird-windows-x86_64.exe web/plugins/
-          cp web/plugins/frida-*/frida-gadget-*.so web/plugins/ 2>/dev/null || true
-          ls web/plugins
-      - name: Unpack the loaders older releases mapped
-        # web/discord.json's `loaders` map names upstream releases; their
-        # site archives carry the old Discord builds' loaders. old-loaders.sh
-        # reads GITHUB_REPOSITORY, so point it at upstream explicitly.
+          cp assets/phoenix-windows-x86_64.dll assets/sunbird-windows-x86_64.exe web/plugins/
+          ls -l web/plugins
+      # web/discord.json's `loaders` map names upstream releases, which the
+      # fork never made, so they come from there.
+      - name: Unpack the loaders of older releases
         env:
           GH_TOKEN: ${{ github.token }}
-          GITHUB_REPOSITORY: sunbird-tools/sunbird
+          LOADERS_REPO: sunbird-tools/sunbird
         run: |
-          releases=$(node -e 'const j=require("./web/discord.json");console.log([...new Set(Object.values(j.loaders??{}).map(l=>l.release))].join(" "))')
-          echo "old loaders from: $releases"
-          sh scripts/old-loaders.sh web/loaders $releases
+          mapfile -t releases < <(jq -r '[.loaders // {} | .[].release] | unique | .[]' web/discord.json)
+          echo "old loaders from: ${releases[*]}"
+          sh scripts/old-loaders.sh web/loaders "${releases[@]}"
       - name: Bundle the plugins and write version.json
-        env:
-          ESBUILD: esbuild
-        run: node web/tools/bundle-plugins.ts
-      - name: Build the site's web UI assets
-        # nix/release.nix tars pkg into every site archive and
-        # assemble-site.sh unpacks it by name, so the patcher ships with it.
-        run: |
-          cargo build --locked --profile wasm -p patcher-web --target wasm32-unknown-unknown
-          wasm-bindgen --target web --out-dir web/pkg \
-            target/wasm32-unknown-unknown/wasm/patcher_web.wasm
+        run: nix develop --no-update-lock-file --command node web/tools/bundle-plugins.ts
       - name: Assemble the site archive
         run: |
-          test -f web/version.json
-          tar -czf site.tar.gz -C web pkg plugins version.json discord.json
-          tar -tzf site.tar.gz | head -5
+          jq -e '.loader != "0" and .loader_crcs["phoenix-windows-x86_64.dll"] and .launcher_crcs["sunbird-windows-x86_64.exe"]' web/version.json
+          # As nix/release.nix: the unsigned launcher ships as a release asset
+          # only, since serving it got upstream's whole site flagged.
+          rm web/plugins/sunbird-windows-x86_64.exe
           cp web/version.json assets/
+          tar -czf site.tar.gz -C web pkg plugins version.json discord.json
+          ls -l site.tar.gz assets
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: site
@@ -163,9 +141,21 @@ jobs:
 
   publish:
     name: Publish the release
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
-    needs: [windows, site]
+    needs: site
+    timeout-minutes: 15
+    permissions:
+      contents: write # creates the release and sends the repository dispatch
+    env:
+      GH_REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: Cargo.toml
+          sparse-checkout-cone-mode: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: site
@@ -173,38 +163,30 @@ jobs:
       - name: Work out the tag
         id: tag
         env:
-          GH_REPO: ${{ github.repository }}
-          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
-          tag="${{ inputs.tag }}"
-          if [ -z "$tag" ] && [ "${{ github.ref_type }}" = tag ]; then
-            tag="${{ github.ref_name }}"
+          tag=$INPUT_TAG
+          if [ -z "$tag" ] && [ "$GITHUB_REF_TYPE" = tag ]; then
+            tag=$GITHUB_REF_NAME
           fi
           if [ -z "$tag" ]; then
-            version=$(sed -n '/\[workspace.package\]/,/^\[/ s/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+            version=$(sed -n '/^\[workspace\.package\]/,/^\[/ s/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
             tag="v$version"
             if gh release view "$tag" >/dev/null 2>&1; then
-              tag="v$version-r${{ github.run_number }}"
+              tag="$tag-r$GITHUB_RUN_NUMBER"
             fi
           fi
-          case $tag in
-            v[0-9]*.[0-9]*.[0-9]*) ;;
-            *) echo "tag must look like v1.2.3, not $tag" >&2; exit 1 ;;
-          esac
+          if ! [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "tag must look like v1.2.3, not $tag" >&2
+            exit 1
+          fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
       - name: Create the release
         env:
-          GH_REPO: ${{ github.repository }}
-          GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.tag.outputs.tag }}
         run: |
           gh release create "$TAG" dist/site.tar.gz dist/assets/* \
-            --latest --title "$TAG" \
-            --notes "The fork's own update channel: site.tar.gz for GitHub
-          Pages (deploy-site.yml) and the Windows launcher, loader and
-          version.json for the launcher's releases/latest fallback."
+            --latest --target "$GITHUB_SHA" --title "$TAG" \
+            --notes "The fork's own update channel: the Windows launcher and loader, and the site archive that deploy-site.yml serves on GitHub Pages."
       - name: Serve the channels on Pages
-        env:
-          GH_REPO: ${{ github.repository }}
-          GH_TOKEN: ${{ github.token }}
         run: gh api --method POST "repos/$GH_REPO/dispatches" -f event_type=deploy-site
