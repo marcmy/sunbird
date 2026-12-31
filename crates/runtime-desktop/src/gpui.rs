@@ -682,6 +682,8 @@ enum Action {
    SetStartupSetting(fn(&mut crate::config::LauncherConfig, bool)),
    SetTrayIcon,
    SetWideComposer,
+   SetWasmProfiling,
+   CopyWasmProfile,
    SetThemeUpdates,
    /// The Prerelease Channel switch, which `channel_gate` may hold back.
    SetPrerelease,
@@ -811,6 +813,11 @@ unsafe fn switch_callback(
          },
          Action::SetThemeUpdates => {
             crate::config::update(|config| config.update_themes = on);
+            std::thread::spawn(crate::config::save_switch_or_report);
+            crate::settings::refresh();
+         },
+         Action::SetWasmProfiling => {
+            crate::config::update(|config| config.wasm_profiling = on);
             std::thread::spawn(crate::config::save_switch_or_report);
             crate::settings::refresh();
          },
@@ -996,6 +1003,7 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
                }
             });
          },
+         Action::CopyWasmProfile => general::copy_wasm_profile(),
          Action::ExportPlugins => plugins::export_list(),
          Action::ImportPlugins => {
             std::thread::spawn(plugins::import_list);

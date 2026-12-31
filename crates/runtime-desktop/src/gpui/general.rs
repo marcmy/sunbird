@@ -48,11 +48,52 @@ pub(super) fn render_tab(b: &Builder, mut root: RawDiv) -> RawDiv {
       );
       root = b.push_div(root, b.push_div(card, switch));
    }
+   root = heading(b, root, "Plugin performance");
+   root = b.push_div(root, profiling_card(b));
    root = heading(b, root, "Startup");
    root = b.push_div(root, startup_card(b));
    root = heading(b, root, "Appearance");
    root = b.push_div(root, appearance_card(b));
    root
+}
+
+fn profiling_card(b: &Builder) -> RawDiv {
+   let mut card = b.card(12.0, 16.0, 8.0, 0.20);
+   let active = phoenix_runtime::wasm::profiling_enabled();
+   card = b.push_div(card, b.switch_row(
+      "sunbird-wasm-profiling",
+      "WASM plugin profiling",
+      Some(if active {
+         "Collecting local timing and memory-request counters. Changes apply after restart."
+      } else {
+         "Collect local timing and memory-request counters. Restart to enable."
+      }),
+      crate::config::load().wasm_profiling,
+      Action::SetWasmProfiling,
+   ));
+   if active {
+      card = b.push_div(card, b.divider());
+      card = b.push_div(card, b.action_row(
+         "sunbird-copy-wasm-profile",
+         "WASM plugin profile",
+         "Copy current plugin CPU, wall time, and linear-memory request counters. Nothing is uploaded.",
+         "Copy profile",
+         BtnVariant::Secondary,
+         BtnSize::Medium,
+         Action::CopyWasmProfile,
+      ));
+   }
+   card
+}
+
+pub(super) fn copy_wasm_profile() {
+   let Some(report) = phoenix_runtime::wasm::profile_report() else {
+      return;
+   };
+   match phoenix_ui_desktop::copy(&report) {
+      Ok(()) => phoenix_ui_desktop::toast("Copied WASM plugin profile"),
+      Err(_) => phoenix_ui_desktop::toast("Could not copy WASM plugin profile"),
+   }
 }
 
 /// A muted heading above a card, so a long tab reads as groups.

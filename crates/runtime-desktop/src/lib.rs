@@ -840,6 +840,9 @@ pub fn open_gate_only(home: &Path) -> Result<(), Error> {
 pub fn start(home: PathBuf, bundled: Vec<Plugin>) -> Result<Started, Error> {
    #[cfg(not(target_os = "linux"))]
    safe_mode::begin(&home);
+   phoenix_runtime::wasm::configure_profiling(
+      config::read(&home).is_some_and(|config| config.wasm_profiling),
+   );
    mana_theme::load_persisted(&home);
    // `recovery` stages plugins for the loader it installs on every OS.
    phoenix_runtime::update::adopt_staged(&home, &home.join("plugins"));

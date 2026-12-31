@@ -71,6 +71,8 @@ pub struct LauncherConfig {
    pub tray_icon:          bool,
    /// Let long drafts use the space below plugin buttons.
    pub wide_composer:      bool,
+   /// Collect local WASM timing and memory diagnostics on next start.
+   pub wasm_profiling:     bool,
    /// Where the launcher fetches the loader from on its next start, which
    /// the runtime's update checks follow from then on.
    pub channel:            Channel,
@@ -89,6 +91,7 @@ impl Default for LauncherConfig {
          developer_mode:     false,
          tray_icon:          true,
          wide_composer:      false,
+         wasm_profiling:     false,
          channel:            Channel::Stable,
          icon:               AppIcon::Default,
       }
@@ -127,6 +130,7 @@ impl LauncherConfig {
             "developer_mode" => config.developer_mode = value,
             "tray_icon" => config.tray_icon = value,
             "wide_composer" => config.wide_composer = value,
+            "wasm_profiling" => config.wasm_profiling = value,
             _ => {},
          }
       }
@@ -136,7 +140,7 @@ impl LauncherConfig {
    #[must_use]
    pub fn render(self) -> String {
       let mut text = format!(
-         "onboarded={}\nauto_start={}\nstart_minimized={}\nauto_update={}\nupdate_themes={}\npatch_build_expiry={}\ndeveloper_mode={}\ntray_icon={}\nwide_composer={}\n",
+         "onboarded={}\nauto_start={}\nstart_minimized={}\nauto_update={}\nupdate_themes={}\npatch_build_expiry={}\ndeveloper_mode={}\ntray_icon={}\nwide_composer={}\nwasm_profiling={}\n",
          self.onboarded,
          self.auto_start,
          self.start_minimized,
@@ -145,7 +149,8 @@ impl LauncherConfig {
          self.patch_build_expiry,
          self.developer_mode,
          self.tray_icon,
-         self.wide_composer
+         self.wide_composer,
+         self.wasm_profiling
       );
       text.push_str("channel=");
       text.push_str(self.channel.name());
@@ -355,9 +360,18 @@ mod tests {
             && !defaults.developer_mode
             && defaults.tray_icon
             && !defaults.wide_composer
+            && !defaults.wasm_profiling
             && defaults.channel == Channel::Stable
             && defaults.icon == AppIcon::Default
       );
+   }
+
+   #[test]
+   fn wasm_profile_is_opt_in_and_ignores_invalid_values() {
+      assert!(!LauncherConfig::parse("").wasm_profiling);
+      assert!(!LauncherConfig::parse("wasm_profiling=yes").wasm_profiling);
+      assert!(LauncherConfig::parse("wasm_profiling=true").wasm_profiling);
+      assert!(!LauncherConfig::parse("wasm_profiling=true\nwasm_profiling=false").wasm_profiling);
    }
 
    #[test]
@@ -372,6 +386,7 @@ mod tests {
          developer_mode:     true,
          tray_icon:          false,
          wide_composer:      true,
+         wasm_profiling:     true,
          channel:            Channel::Prerelease,
          icon:               AppIcon::Custom,
       };
