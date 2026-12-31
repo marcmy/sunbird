@@ -704,129 +704,6 @@ mod linux {
       unsafe { original(text) }
    }
 
-   /// `Option<Rc<dyn PlatformDisplay>>`, `ptr` 0 for `None`.
-   #[repr(C)]
-   #[derive(Clone, Copy)]
-   struct DisplayRc {
-      ptr:    usize,
-      vtable: usize,
-   }
-
-   #[repr(C)]
-   struct DisplayVec {
-      cap: usize,
-      ptr: *const DisplayRc,
-      len: usize,
-   }
-
-   type PrimaryDisplayFn = unsafe extern "C" fn(*const u8) -> DisplayRc;
-   type DisplaysFn = unsafe extern "C" fn(*mut DisplayVec, *const u8);
-
-   struct PrimaryDisplay {
-      orig:     PrimaryDisplayFn,
-      displays: DisplaysFn,
-   }
-
-   static PRIMARY_DISPLAY: OnceLock<PrimaryDisplay> = OnceLock::new();
-   static FALLBACK_DISPLAY: OnceLock<Option<(usize, usize)>> = OnceLock::new();
-
-   /// Wayland has no primary display, which leaves the overlay without one on
-   /// `KWin`, so fall back to the first display.
-   unsafe extern "C" fn primary_display_detour(platform: *const u8) -> DisplayRc {
-      let Some(hook) = PRIMARY_DISPLAY.get() else {
-         return DisplayRc {
-            ptr:    0,
-            vtable: 0,
-         };
-      };
-      // SAFETY: same argument.
-      let primary = unsafe { (hook.orig)(platform) };
-      if primary.ptr != 0 {
-         return primary;
-      }
-      let Some((ptr, vtable)) = *FALLBACK_DISPLAY.get_or_init(|| first_display(hook, platform))
-      else {
-         return primary;
-      };
-      // SAFETY: the cache owns one strong count; this hands out another. Main
-      // thread only.
-      unsafe { *(ptr as *mut usize) += 1 };
-      DisplayRc {
-         ptr,
-         vtable,
-      }
-   }
-
-   fn first_display(hook: &PrimaryDisplay, platform: *const u8) -> Option<(usize, usize)> {
-      let mut displays = DisplayVec {
-         cap: 0,
-         ptr: std::ptr::null(),
-         len: 0,
-      };
-      // SAFETY: same platform.
-      unsafe { (hook.displays)(&raw mut displays, platform) };
-      if displays.len == 0
-         || displays.cap < displays.len
-         || displays.ptr.is_null()
-         || !displays.ptr.is_aligned()
-      {
-         log::warn!("desktop overlay: displays() returned no readable Vec");
-         return None;
-      }
-      // SAFETY: `len > 0`. The `Vec` and the rest are leaked, once.
-      let first = unsafe { *displays.ptr };
-      log::info!(
-         "desktop overlay: no primary display, using the first of {}",
-         displays.len
-      );
-      Some((first.ptr, first.vtable))
-   }
-
-   fn install_primary_display(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-      let found = crate::located::PRIMARY_DISPLAY.get(ix);
-      let found = match found {
-         Ok(found) => found,
-         Err(err) => {
-            log::warn!("desktop overlay: {err}");
-            return;
-         },
-      };
-      // `displays` returns through `x8` on arm64.
-      let displays = if crate::X86_CODE {
-         Some(found.displays)
-      } else {
-         phoenix_hook::image::sret_caller(found.displays)
-      };
-      let Some(displays) = displays else {
-         log::warn!("desktop overlay: no memory for a displays thunk");
-         return;
-      };
-      // SAFETY: from `prepare`, before Discord's threads run.
-      let trampoline = match unsafe {
-         image.hook_entry(
-            found.primary_display,
-            primary_display_detour as *const () as usize,
-         )
-      } {
-         Ok(trampoline) => trampoline,
-         Err(err) => {
-            log::warn!("desktop overlay: {err}");
-            return;
-         },
-      };
-      // SAFETY: located by sigs.
-      let _ = PRIMARY_DISPLAY.set(unsafe {
-         PrimaryDisplay {
-            orig:     std::mem::transmute::<usize, PrimaryDisplayFn>(trampoline),
-            displays: std::mem::transmute::<usize, DisplaysFn>(displays),
-         }
-      });
-      log::info!(
-         "desktop overlay: hooked primary_display @ {:#x}",
-         found.primary_display
-      );
-   }
-
    /// Runs on GPUI's main thread each time it asks an X11 window for a frame,
    /// from the window's refresh timer or an `Expose`. While a forced redraw is
    /// due it sets the window's `force_render_after_recovery`, which `refresh`
@@ -889,7 +766,9 @@ mod linux {
          offer_system_frames();
          #[cfg(target_arch = "x86_64")]
          check_http_video_source(image, ix);
-         install_primary_display(image, ix);
+         // Keep the host's own primary-display selection. The old Wayland
+         // overlay fallback depended on unverified foreign Vec and Rc layouts.
+         // A host without a primary display may not show that overlay.
          install_x11_frame(image, ix);
          let found = crate::located::WAYLAND_FRAME.get(ix);
          let found = match found {
