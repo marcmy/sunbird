@@ -1,0 +1,148 @@
+name: Fork source CI
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - 'sync/validated/**'
+      - 'upstream-conflict/main/**'
+      - 'upstream-review/main/**'
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  source:
+    name: Source checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify exact checked-out commit
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - name: Check host workspace compilation
+        run: nix develop --no-update-lock-file .#source-ci --command cargo check --locked --workspace --all-targets
+      - name: Run standalone library unit tests (no Discord process)
+        run: nix develop --no-update-lock-file .#source-ci --command cargo test --locked --lib -p phoenix-icon -p phoenix-wire -p phoenix-themes -p sunbird-sdk-macros -p stand-in
+      - name: Verify plugin manifest and lock consistency
+        run: nix develop --no-update-lock-file .#source-ci --command cargo metadata --locked --manifest-path plugins/Cargo.toml --format-version 1 >/dev/null
+      - name: Verify external catalog retention and current SDK (source only)
+        run: bash scripts/check-external-catalog-source.sh
+      - name: Offline translation plugin regression (synthetic gateway and mocked HTTP)
+        run: |
+          export SUNBIRD_EVENTS="$RUNNER_TEMP/translate-offline/events"
+          export SUNBIRD_PLUGINS="$RUNNER_TEMP/translate-offline/plugins"
+          export SUNBIRD_STAND_IN="$GITHUB_WORKSPACE/target/release/libstand_in.so"
+          export SUNBIRD_REQUIRE_SUPPORTED=1
+          export SUNBIRD_PACK_LOCKED=1
+          mkdir -p "$SUNBIRD_EVENTS" "$SUNBIRD_PLUGINS"
+          # Only fabricated event labels from the runtime API, not a client binary.
+          printf '%s\n' MESSAGE_CREATE MESSAGE_UPDATE MESSAGE_DELETE READY READY_SUPPLEMENTAL PRESENCE_UPDATE > "$SUNBIRD_EVENTS/linux.events"
+          nix develop --no-update-lock-file .#source-ci --command cargo build --locked --release -p stand-in
+          nix develop --no-update-lock-file .#source-ci --command cargo build --locked --profile dev-fast -p plugin-pack
+          nix develop --no-update-lock-file .#source-ci --command target/dev-fast/plugin-pack --dev plugins/translate --out "$SUNBIRD_PLUGINS"
+          nix develop --no-update-lock-file .#source-ci --command cargo test --locked --profile dev-fast -p plugin-harness --test plugins translate:: -- --test-threads=1
+      - name: Offline QoL plugin regressions (synthetic gateway and mocked Discord)
+        run: |
+          export SUNBIRD_EVENTS="$RUNNER_TEMP/qol-offline/events"
+          export SUNBIRD_PLUGINS="$RUNNER_TEMP/qol-offline/plugins"
+          export SUNBIRD_STAND_IN="$GITHUB_WORKSPACE/target/release/libstand_in.so"
+          export SUNBIRD_REQUIRE_SUPPORTED=1
+          export SUNBIRD_PACK_LOCKED=1
+          mkdir -p "$SUNBIRD_EVENTS" "$SUNBIRD_PLUGINS"
+          printf '%s\n' MESSAGE_CREATE MESSAGE_UPDATE MESSAGE_DELETE READY READY_SUPPLEMENTAL PRESENCE_UPDATE > "$SUNBIRD_EVENTS/linux.events"
+          # Reuse the stand-in and plugin-pack built by the preceding synthetic test.
+          nix develop --no-update-lock-file .#source-ci --command target/dev-fast/plugin-pack --dev \
+            plugins/better-chat-copy plugins/copy-attachment-links plugins/copy-code-blocks \
+            plugins/copy-message-timestamp plugins/text-stats plugins/unit-converter \
+            plugins/text-encoder --out "$SUNBIRD_PLUGINS"
+          # Require every expected test to be present before running the synthetic bodies.
+          for spec in better_chat_copy:2 copy_attachment_links:1 copy_code_blocks:2 copy_message_timestamp:1 text_stats:1 unit_converter:1 text_encoder:1; do
+            module="${spec%:*}"
+            expected_count="${spec#*:}"
+            listed="$(nix develop --no-update-lock-file .#source-ci --command cargo test --locked --profile dev-fast -p plugin-harness --test plugins "$module::" -- --list)"
+            count="$(printf '%s\n' "$listed" | grep -c "^$module::.*: test$" || true)"
+            test "$count" -eq "$expected_count"
+            nix develop --no-update-lock-file .#source-ci --command cargo test --locked --profile dev-fast -p plugin-harness --test plugins "$module::" -- --test-threads=1
+          done
+      - name: Native QoL helper and migration synthetic tests
+        run: |
+          for file in plugins/better-chat-copy/src/transcript.rs \
+            plugins/copy-message-timestamp/src/timestamp.rs plugins/copy-attachment-links/src/links.rs \
+            plugins/copy-code-blocks/src/blocks.rs; do
+            nix develop --no-update-lock-file .#source-ci --command rustc --edition=2024 --test "$file" -o "$RUNNER_TEMP/qol-helper-test"
+            "$RUNNER_TEMP/qol-helper-test"
+          done
+          PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-vencord-settings-dry-run.py
+      - name: Run standalone updater tests when the independent crate is present
+        run: |
+          if test -e tools/update-core/Cargo.toml || test -e tools/update-core/Cargo.lock; then
+            test -f tools/update-core/Cargo.toml
+            test -f tools/update-core/Cargo.lock
+            nix develop --no-update-lock-file .#source-ci --command cargo test --locked --manifest-path tools/update-core/Cargo.toml
+          else
+            echo 'No standalone updater crate on this branch.'
+          fi
+      - name: Type-check standalone utility plugins and run bounded helper fixtures
+        run: |
+          nix develop --no-update-lock-file .#source-ci --command cargo check --locked --manifest-path plugins/Cargo.toml --target wasm32-unknown-unknown -p text-stats -p unit-converter -p text-encoder
+          for file in plugins/text-stats/src/stats.rs plugins/unit-converter/src/units.rs plugins/text-encoder/src/encoding.rs; do
+            nix develop --no-update-lock-file .#source-ci --command rustc --edition=2024 --test "$file" -o "$RUNNER_TEMP/qol-utility-test"
+            "$RUNNER_TEMP/qol-utility-test"
+          done
+      - name: Ensure checks did not rewrite lockfiles
+        run: git diff --exit-code -- Cargo.lock plugins/Cargo.lock flake.lock frida/package-lock.json tools/update-core/Cargo.lock
+  windows:
+    name: Windows x64 source checks
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify exact checked-out commit
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw 'Unexpected checkout' }
+      - name: Rust toolchain and LLVM
+        shell: pwsh
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
+          rustup override set stable-x86_64-pc-windows-msvc
+          rustc --version
+          $llvm = "C:\Program Files\LLVM\bin"
+          if (!(Test-Path "$llvm\clang-cl.exe")) { throw "LLVM clang-cl unavailable" }
+          $llvm | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          "LIBCLANG_PATH=$llvm" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Check integrated desktop source and tests
+        run: cargo check --locked --tests -p phoenix-runtime-desktop
+      - name: Runtime library tests
+        run: cargo test --locked --lib -p phoenix-runtime
+      - name: Desktop configuration tests
+        run: cargo test --locked --lib -p phoenix-runtime-desktop config::tests
+      - name: Pacing and recovery tests when frame-pacing module is present
+        shell: pwsh
+        run: |
+          if (Test-Path crates/runtime-desktop/src/frame_pacing/policy.rs) {
+            $tests = cargo test --locked --lib -p phoenix-runtime-desktop -- --list
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            foreach ($filter in @('frame_pacing::policy::tests', 'safe_mode::pacing_tests')) {
+              if (!($tests | Select-String -SimpleMatch "${filter}::")) { throw "Expected tests missing: $filter" }
+              cargo test --locked --lib -p phoenix-runtime-desktop $filter
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+          } else {
+            Write-Host 'Frame pacing module is not present on this branch.'
+          }
+      - name: Ensure checks did not rewrite lockfiles
+        run: git diff --exit-code -- Cargo.lock plugins/Cargo.lock flake.lock frida/package-lock.json tools/update-core/Cargo.lock

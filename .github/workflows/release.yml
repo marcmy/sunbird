@@ -1,0 +1,192 @@
+name: release
+# The fork's packaging entry point, standing in for upstream's Circus release
+# effect (nix/publish.nu + nix/release.nix): it builds the Windows launcher
+# and loader and the site archive the updater and launcher read, attaches them
+# to a GitHub release, then starts deploy-site.yml so the channels come up on
+# the fork's Pages. update.rs and the launcher fetch from
+# https://marcmy.github.io/sunbird/ and this repository's releases.
+#
+# Run it from the Actions tab (the tag defaults to the workspace version), or
+# push a `v*` tag. A pull request that changes the packaging builds everything
+# and publishes nothing.
+#
+# It ships Windows x64 and Android. The desktop Linux, Windows arm64, macOS and
+# iOS loaders are only built by nix/release.nix.
+#
+# Pages must serve from GitHub Actions on this repository (Settings -> Pages
+# -> Build and deployment -> Source: GitHub Actions) before deploy-site.yml
+# can publish.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: >-
+          Release tag. Empty uses the workspace version as v<version>, or
+          v<version>-r<run number> when that release already exists.
+        required: false
+        type: string
+  push:
+    tags: ['v*']
+  pull_request:
+    paths:
+      - '.github/workflows/release.yml'
+      - 'scripts/site.nu'
+      - 'scripts/old-loaders.sh'
+      - 'web/tools/bundle-plugins.ts'
+permissions:
+  contents: read
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  windows:
+    name: Windows launcher and loader
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # As fork-source-ci.yml's Windows job: bindgen needs the runner's LLVM.
+      - name: Rust toolchain and LLVM
+        shell: pwsh
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
+          rustup override set stable-x86_64-pc-windows-msvc
+          rustc --version
+          $llvm = "C:\Program Files\LLVM\bin"
+          if (!(Test-Path "$llvm\clang-cl.exe")) { throw "LLVM clang-cl unavailable" }
+          $llvm | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          "LIBCLANG_PATH=$llvm" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      # The launcher's URL tests pin where updates come from.
+      - name: Test the launcher
+        run: cargo test --locked -p phoenix-inject
+      - name: Build the launcher and loader
+        env:
+          # As nix/cargo.nix's crtStatic, so neither needs the Visual C++ runtime installed.
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --locked --release --target x86_64-pc-windows-msvc -p phoenix-loader -p phoenix-inject
+      - name: Name the release assets
+        shell: bash
+        run: |
+          mkdir -p assets
+          cp target/x86_64-pc-windows-msvc/release/phoenix.dll assets/phoenix-windows-x86_64.dll
+          cp target/x86_64-pc-windows-msvc/release/phoenix-inject.exe assets/sunbird-windows-x86_64.exe
+          ls -l assets
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows
+          path: assets
+          if-no-files-found: error
+
+  site:
+    name: Site archive
+    runs-on: ubuntu-latest
+    needs: windows
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '26'
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows
+          path: assets
+      # The flake's shell has the NDK, the Rust targets, esbuild and the
+      # wasm-bindgen that upstream builds these with.
+      - name: Build the Android loaders and the web patcher
+        run: nix develop --no-update-lock-file --command nu scripts/site.nu web
+      # What nix/release.nix's natives put beside the plugins, so version.json
+      # lists the loaders and launchers with their checksums.
+      - name: Add the Windows files and the launcher scripts
+        run: |
+          cp scripts/install-discord.sh scripts/sunbird-linux.sh scripts/sunbird-macos.sh web/plugins/
+          cp assets/phoenix-windows-x86_64.dll assets/sunbird-windows-x86_64.exe web/plugins/
+          ls -l web/plugins
+      # web/discord.json's `loaders` map names upstream releases, which the
+      # fork never made, so they come from there.
+      - name: Unpack the loaders of older releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LOADERS_REPO: sunbird-tools/sunbird
+        run: |
+          mapfile -t releases < <(jq -r '[.loaders // {} | .[].release] | unique | .[]' web/discord.json)
+          echo "old loaders from: ${releases[*]}"
+          sh scripts/old-loaders.sh web/loaders "${releases[@]}"
+      - name: Bundle the plugins and write version.json
+        run: nix develop --no-update-lock-file --command node web/tools/bundle-plugins.ts
+      - name: Assemble the site archive
+        run: |
+          jq -e '.loader != "0" and .loader_crcs["phoenix-windows-x86_64.dll"] and .launcher_crcs["sunbird-windows-x86_64.exe"]' web/version.json
+          # As nix/release.nix: the unsigned launcher ships as a release asset
+          # only, since serving it got upstream's whole site flagged.
+          rm web/plugins/sunbird-windows-x86_64.exe
+          cp web/version.json assets/
+          tar -czf site.tar.gz -C web pkg plugins version.json discord.json
+          ls -l site.tar.gz assets
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: site
+          path: |
+            site.tar.gz
+            assets
+          if-no-files-found: error
+
+  publish:
+    name: Publish the release
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    needs: site
+    timeout-minutes: 15
+    permissions:
+      contents: write # creates the release and sends the repository dispatch
+    env:
+      GH_REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: Cargo.toml
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: site
+          path: dist
+      - name: Work out the tag
+        id: tag
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          tag=$INPUT_TAG
+          if [ -z "$tag" ] && [ "$GITHUB_REF_TYPE" = tag ]; then
+            tag=$GITHUB_REF_NAME
+          fi
+          if [ -z "$tag" ]; then
+            version=$(sed -n '/^\[workspace\.package\]/,/^\[/ s/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+            tag="v$version"
+            if gh release view "$tag" >/dev/null 2>&1; then
+              tag="$tag-r$GITHUB_RUN_NUMBER"
+            fi
+          fi
+          if ! [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "tag must look like v1.2.3, not $tag" >&2
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - name: Create the release
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          gh release create "$TAG" dist/site.tar.gz dist/assets/* \
+            --latest --target "$GITHUB_SHA" --title "$TAG" \
+            --notes "The fork's own update channel: the Windows launcher and loader, and the site archive that deploy-site.yml serves on GitHub Pages."
+      - name: Serve the channels on Pages
+        run: gh api --method POST "repos/$GH_REPO/dispatches" -f event_type=deploy-site
