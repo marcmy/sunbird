@@ -34,3 +34,36 @@ jobs:
         run: nix develop --no-update-lock-file .#source-ci --command cargo metadata --locked --manifest-path plugins/Cargo.toml --format-version 1 >/dev/null
       - name: Ensure checks did not rewrite lockfiles
         run: git diff --exit-code -- Cargo.lock plugins/Cargo.lock flake.lock frida/package-lock.json
+  windows:
+    name: Windows x64 source checks
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify exact checked-out commit
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw 'Unexpected checkout' }
+      - name: Rust toolchain and LLVM
+        shell: pwsh
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
+          rustup override set stable-x86_64-pc-windows-msvc
+          rustc --version
+          $llvm = "C:\Program Files\LLVM\bin"
+          if (!(Test-Path "$llvm\clang-cl.exe")) { throw "LLVM clang-cl unavailable" }
+          $llvm | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          "LIBCLANG_PATH=$llvm" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Check integrated desktop source and tests
+        run: cargo check --locked --tests -p phoenix-runtime-desktop
+      - name: Runtime library tests
+        run: cargo test --locked --lib -p phoenix-runtime
+      - name: Desktop configuration tests
+        run: cargo test --locked --lib -p phoenix-runtime-desktop config::tests
+      - name: Ensure checks did not rewrite lockfiles
+        run: git diff --exit-code -- Cargo.lock plugins/Cargo.lock flake.lock frida/package-lock.json

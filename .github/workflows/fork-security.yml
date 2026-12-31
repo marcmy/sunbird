@@ -57,7 +57,15 @@ jobs:
         run: nix shell --no-update-lock-file --inputs-from . nixpkgs#zizmor --command zizmor --offline .github/workflows
       - name: Detect secrets in checked-out source (redacted)
         if: ${{ !cancelled() }}
-        run: nix shell --no-update-lock-file --inputs-from . nixpkgs#gitleaks --command gitleaks dir --redact --no-banner .
+        run: |
+          report="$RUNNER_TEMP/gitleaks-redacted.json"
+          status=0
+          nix shell --no-update-lock-file --inputs-from . nixpkgs#gitleaks --command gitleaks dir --redact=100 --no-banner --report-format json --report-path "$report" . || status=$?
+          if test -s "$report"; then
+            jq -c '.[] | {File, StartLine, EndLine, RuleID}' "$report"
+            rm -f "$report"
+          fi
+          exit "$status"
       - name: Verify locked Nix inputs
         if: ${{ !cancelled() }}
         run: nix flake metadata --no-update-lock-file --json >/dev/null
