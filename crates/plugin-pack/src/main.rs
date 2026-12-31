@@ -149,10 +149,15 @@ fn pack(plugins: &[PathBuf], out: &Path, build: Build) -> misstep::Result<Vec<Pa
          )
          .env("CARGO_PROFILE_RELEASE_STRIP", "false");
    }
+   // CI can require the existing lockfile without changing interactive builds.
+   if env::var_os("SUNBIRD_PACK_LOCKED").is_some() {
+      cargo.arg("build").arg("--locked");
+   } else {
+      cargo.arg("build");
+   }
    let status = cargo
       .current_dir(&workspace)
       .env_remove("RUSTUP_TOOLCHAIN")
-      .arg("build")
       .arg("--release")
       .arg("--target=wasm32-unknown-unknown")
       .args(names.iter().flat_map(|name| ["-p", name]))
