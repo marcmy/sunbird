@@ -14,46 +14,37 @@ use plugin_harness::{
 };
 use serde::Serialize;
 
-const TRANSLATE: &str = "https://translate-pa.googleapis.com/v1/translate";
-const LANGUAGES: &str = "https://translate-pa.googleapis.com/v1/supportedLanguages";
+const TRANSLATE: &str = "https://translation.googleapis.com/language/translate/v2";
 const KAGI: &str = "https://translate.kagi.com/api/translate";
+const TEST_CREDENTIAL: &str = "synthetic-translation-credential";
 
-/// Google's answer to a translation.
+/// Google's documented Basic v2 answer to one translation.
 #[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
 struct Translated {
-   translation:     &'static str,
-   source_language: &'static str,
+   data: TranslatedData,
+}
+
+#[derive(Serialize)]
+struct TranslatedData {
+   translations: [Translation; 1],
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Languages {
-   source_languages: [Language; 2],
-}
-
-#[derive(Serialize)]
-struct Language {
-   language: &'static str,
-   name:     &'static str,
+struct Translation {
+   translated_text:          &'static str,
+   detected_source_language: &'static str,
 }
 
 fn google(app: &App, translation: &'static str, source_language: &'static str) {
+   app.setting("googleApiKey").text(TEST_CREDENTIAL);
    app.web(TRANSLATE, 200, &Translated {
-      translation,
-      source_language,
-   });
-   app.web(LANGUAGES, 200, &Languages {
-      source_languages: [
-         Language {
-            language: "es",
-            name:     "Spanish",
-         },
-         Language {
-            language: "en",
-            name:     "English",
-         },
-      ],
+      data: TranslatedData {
+         translations: [Translation {
+            translated_text:          translation,
+            detected_source_language: source_language,
+         }],
+      },
    });
 }
 
@@ -116,7 +107,7 @@ scenario!(draws_the_translation_under_the_message, |app| {
 
    app.action().press(&Message::new(900).saying("hola"));
 
-   assert_eq!(under(app, 900), ["hello (Spanish)"]);
+   assert_eq!(under(app, 900), ["hello (es)"]);
 });
 
 scenario!(translates_from_the_toolbar_while_the_setting_is_on, |app| {
@@ -138,7 +129,7 @@ scenario!(translates_from_the_toolbar_while_the_setting_is_on, |app| {
       assert!(button.shown_on(&message));
       button.press(&message);
    }
-   assert_eq!(under(app, 900), ["hello (Spanish)"]);
+   assert_eq!(under(app, 900), ["hello (es)"]);
 
    app.setting("hoverButton").switch(false);
    assert!(app.message_buttons().is_empty());
@@ -149,15 +140,16 @@ scenario!(says_when_the_message_is_in_the_target_language, |app| {
 
    app.action().press(&Message::new(900).saying("hello"));
 
-   assert_eq!(under(app, 900), ["Already in English"]);
+   assert_eq!(under(app, 900), ["Already in en"]);
 });
 
 scenario!(says_when_google_fails, |app| {
+   app.setting("googleApiKey").text(TEST_CREDENTIAL);
    app.web(TRANSLATE, 500, &());
 
    app.action().press(&Message::new(900).saying("hola"));
 
-   assert_eq!(under(app, 900), ["Translation failed: Google answered 500"]);
+   assert_eq!(under(app, 900), ["Translation failed: Google Cloud answered 500"]);
 });
 
 scenario!(says_already_in_a_regional_variant_of_the_target, |app| {
@@ -166,7 +158,7 @@ scenario!(says_already_in_a_regional_variant_of_the_target, |app| {
 
    app.action().press(&Message::new(900).saying("hola"));
 
-   assert_eq!(under(app, 900), ["Already in Spanish"]);
+   assert_eq!(under(app, 900), ["Already in es-419"]);
 });
 
 /// Whether the client has menus on servers and channels; phones list them in
@@ -214,6 +206,7 @@ const STOP: &str = "Stop translating new messages";
 
 scenario!(translates_new_messages_in_channels_picked_from_their_menu, |app| {
    google(app, "hello", "es");
+   app.setting("googleAutomatic").switch(true);
    let server = app.server();
    let picked = server.channel();
    let other = server.channel();
@@ -234,12 +227,13 @@ scenario!(translates_new_messages_in_channels_picked_from_their_menu, |app| {
          .saying("hola"),
    );
 
-   assert_eq!(under(app, 900), ["hello (Spanish)"]);
+   assert_eq!(under(app, 900), ["hello (es)"]);
    assert_eq!(under(app, 901), Vec::<String>::new());
 });
 
 scenario!(translates_new_messages_in_servers_picked_from_their_menu, |app| {
    google(app, "hello", "es");
+   app.setting("googleAutomatic").switch(true);
    let picked = app.server();
    let other = app.server();
    on_server(app, TRANSLATE_NEW, picked);
@@ -259,12 +253,13 @@ scenario!(translates_new_messages_in_servers_picked_from_their_menu, |app| {
          .saying("hola"),
    );
 
-   assert_eq!(under(app, 902), ["hello (Spanish)"]);
+   assert_eq!(under(app, 902), ["hello (es)"]);
    assert_eq!(under(app, 905), Vec::<String>::new());
 });
 
 scenario!(stops_translating_a_server_taken_off_from_its_menu, |app| {
    google(app, "hello", "es");
+   app.setting("googleAutomatic").switch(true);
    let server = app.server();
    on_server(app, TRANSLATE_NEW, server);
    assert!(
@@ -287,6 +282,8 @@ scenario!(stops_translating_a_server_taken_off_from_its_menu, |app| {
 });
 
 scenario!(stays_quiet_when_a_picked_channel_fails, |app| {
+   app.setting("googleApiKey").text(TEST_CREDENTIAL);
+   app.setting("googleAutomatic").switch(true);
    app.web(TRANSLATE, 500, &());
    let server = app.server();
    let channel = server.channel();
@@ -321,22 +318,93 @@ scenario!(says_when_kagi_rejects_the_token, |app| {
    ]);
 });
 
-scenario!(uses_google_once_kagi_runs_out_of_quota, |app| {
+scenario!(does_not_fall_back_once_kagi_runs_out_of_quota, |app| {
    kagi(app, 429);
    google(app, "hello", "es");
 
    app.action().press(&Message::new(900).saying("hola"));
 
-   assert_eq!(under(app, 900), ["hello (Spanish)"]);
+   assert_eq!(under(app, 900), ["Translation failed: Kagi quota exceeded"]);
+   assert_eq!(app.fetched().len(), 1);
+   assert!(app.fetched()[0].starts_with(KAGI));
 });
 
-scenario!(uses_google_for_kagi_without_a_token, |app| {
+scenario!(does_not_fall_back_for_kagi_without_a_token, |app| {
    app.setting("service").pick("kagi");
    google(app, "hello", "es");
 
    app.action().press(&Message::new(900).saying("hola"));
 
-   assert_eq!(under(app, 900), ["hello (Spanish)"]);
+   assert_eq!(under(app, 900), ["Translation failed: Kagi is selected without a session token"]);
+   assert!(app.fetched().is_empty());
+});
+
+scenario!(google_requires_explicit_credential, |app| {
+   app.action().press(&Message::new(900).saying("hola"));
+
+   assert_eq!(under(app, 900), ["Translation failed: Google Cloud is selected without an API key"]);
+   assert!(app.fetched().is_empty());
+});
+
+scenario!(google_rejects_credential_with_invalid_header_characters, |app| {
+   app.setting("googleApiKey").text("synthetic\r\nheader");
+   app.action().press(&Message::new(900).saying("hola"));
+
+   assert_eq!(under(app, 900), ["Translation failed: Google Cloud API key has invalid characters"]);
+   assert!(app.fetched().is_empty());
+});
+
+scenario!(google_posts_plain_text_with_credential_only_in_header, |app| {
+   google(app, "hello", "es");
+   app.action().press(&Message::new(900).saying("hola & <amigo>"));
+
+   let requests = app.raw_requests();
+   let google_requests: Vec<_> = requests.iter()
+      .filter(|r| r.url.starts_with("https://")).collect();
+   let [request] = &google_requests[..] else { panic!("expected one request"); };
+   assert_eq!(request.url, TRANSLATE);
+   assert_eq!(request.method, "POST");
+   assert!(request.headers.iter().any(|(k,v)| k.eq_ignore_ascii_case("x-goog-api-key") && v == TEST_CREDENTIAL));
+   let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+   assert_eq!(body, serde_json::json!({"q":["hola & <amigo>"],"target":"en","format":"text"}));
+   assert!(!String::from_utf8_lossy(&request.body).contains(TEST_CREDENTIAL));
+   assert_eq!(under(app, 900), ["hello (es)"]);
+});
+
+scenario!(google_refuses_redirects, |app| {
+   google(app, "hello", "es");
+   app.redirect(TRANSLATE, "https://unrelated.invalid/forward");
+   app.action().press(&Message::new(900).saying("hola"));
+
+   assert_eq!(app.fetched(), [TRANSLATE]);
+   assert_eq!(under(app, 900), ["Translation failed: Google Cloud request failed (redirects are not allowed)"]);
+});
+
+scenario!(google_automatic_is_off_until_explicitly_enabled, |app| {
+   google(app, "hello", "es");
+   let server = app.server();
+   let channel = server.channel();
+   on_channel(app, TRANSLATE_NEW, channel);
+   let message = |id| Message::new(id).in_server(server).in_channel(channel.id()).saying("hola");
+
+   app.gateway(Event::MessageCreate, &message(900));
+   assert!(app.fetched().is_empty());
+   assert!(under(app, 900).is_empty());
+
+   app.setting("googleAutomatic").switch(true);
+   app.gateway(Event::MessageCreate, &message(901));
+   assert_eq!(app.fetched(), [TRANSLATE]);
+   assert_eq!(under(app, 901), ["hello (es)"]);
+});
+
+scenario!(kagi_same_language_does_not_call_google, |app| {
+   kagi(app, 200);
+   google(app, "hello", "es");
+   app.setting("target").text("es");
+   app.action().press(&Message::new(900).saying("hola"));
+   assert_eq!(under(app, 900), ["Already in Español"]);
+   assert_eq!(app.fetched().len(), 1);
+   assert!(app.fetched()[0].starts_with(KAGI));
 });
 
 scenario!(leaves_new_messages_when_kagi_has_no_token, |app| {
@@ -344,6 +412,7 @@ scenario!(leaves_new_messages_when_kagi_has_no_token, |app| {
    let server = app.server();
    on_server(app, TRANSLATE_NEW, server);
    google(app, "hello", "es");
+   app.setting("googleAutomatic").switch(true);
 
    app.gateway(
       Event::MessageCreate,
@@ -354,11 +423,13 @@ scenario!(leaves_new_messages_when_kagi_has_no_token, |app| {
    );
 
    assert_eq!(under(app, 903), Vec::<String>::new());
+   assert!(app.fetched().is_empty());
 });
 
 scenario!(leaves_new_messages_once_kagi_runs_out_of_quota, |app| {
    kagi(app, 429);
    google(app, "hello", "es");
+   app.setting("googleAutomatic").switch(true);
    let server = app.server();
    let channel = server.channel();
    on_channel(app, TRANSLATE_NEW, channel);
@@ -372,12 +443,15 @@ scenario!(leaves_new_messages_once_kagi_runs_out_of_quota, |app| {
    );
 
    assert_eq!(under(app, 904), Vec::<String>::new());
+   assert_eq!(app.fetched().len(), 1);
+   assert!(app.fetched()[0].starts_with(KAGI));
 });
 
 // The menus and the Channels setting edit one list: a channel picked from its
 // menu stops when the setting is cleared, and a typed one shows Stop.
 scenario!(menus_and_the_setting_edit_the_same_list, |app| {
    google(app, "hello", "es");
+   app.setting("googleAutomatic").switch(true);
    let server = app.server();
    let menu = server.channel();
    let typed = server.channel();
@@ -403,5 +477,5 @@ scenario!(menus_and_the_setting_edit_the_same_list, |app| {
    }
 
    assert_eq!(under(app, 907), Vec::<String>::new(), "the setting replaced the list");
-   assert_eq!(under(app, 908), ["hello (Spanish)"]);
+   assert_eq!(under(app, 908), ["hello (es)"]);
 });
