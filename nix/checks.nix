@@ -142,12 +142,45 @@ let
     androidLocators
     mobileColors
     ;
+  # Apply the reviewed retention fix only to the pinned external catalog used
+  # by the checks below. This does not change package or release inputs.
+  externalCatalogLock = (builtins.fromJSON (builtins.readFile ../flake.lock)).nodes.plugins.locked;
+  reviewedCatalog = {
+    lastModified = 1798046016;
+    narHash = "sha256-xsQjha2zeaDmwxoAeyGIa6bdyro11arVThaAE/mpRGU=";
+    owner = "sunbird-tools";
+    repo = "plugins";
+    rev = "ef57c7f7744c637b976e58d0d855158c0d5931a9";
+    type = "github";
+  };
+  retentionPatch = ../scripts/message-logger-retention.patch;
+  patchedPluginsRepo =
+    assert lib.assertMsg (externalCatalogLock == reviewedCatalog)
+      "External catalog pin changed; review and revalidate the retention patch before updating";
+    assert lib.assertMsg (
+      (pluginsRepo.rev or null) == reviewedCatalog.rev
+      && (pluginsRepo.narHash or null) == reviewedCatalog.narHash
+    ) "External catalog input does not match the reviewed locked revision and hash";
+    assert lib.assertMsg (
+      builtins.hashFile "sha256" retentionPatch
+      == "a2de387f25c673cd02f5ffd2c8401202faa18db96acf1b7883d8eeeb962934bb"
+    ) "External catalog retention patch changed; review and revalidate the patch";
+    pkgs.applyPatches {
+      name = "sunbird-external-catalog-retention";
+      src = builtins.path {
+        path = pluginsRepo.outPath;
+        name = "sunbird-external-catalog-pinned";
+        sha256 = reviewedCatalog.narHash;
+      };
+      patches = [ retentionPatch ];
+    };
+
   pluginChecks = import ./plugin-checks.nix {
     plugins = pkgs.symlinkJoin {
       name = "sunbird-tested-plugins";
       paths = [
         plugins
-        (plugins.repo pluginsRepo)
+        (plugins.repo patchedPluginsRepo)
       ];
     };
     inherit
@@ -209,6 +242,8 @@ androidChecks
   };
 }
 // {
+  # Patch-only derivation: no client build, native plugin execution, or packaging.
+  external-catalog-patched-source = patchedPluginsRepo;
   clippy-host = craneNightly.cargoClippy (
     hostChecks
     // {
