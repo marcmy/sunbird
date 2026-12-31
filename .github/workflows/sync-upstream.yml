@@ -1,8 +1,10 @@
 name: Sync upstream
-# Manual, disabled by default. Activate only after reviewing the required
+# Scheduled/manual, disabled by default. Activate only after reviewing the required
 # source/security gates and configuring the restricted upstream-sync environment.
 on:
   workflow_dispatch:
+  schedule:
+    - cron: '17 */6 * * *'
 
 permissions: {}
 
@@ -23,16 +25,16 @@ jobs:
     permissions:
       actions: write
       contents: write
+      pull-requests: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: main
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Sync source after exact-commit push checks
+      - name: Sync source after exact-commit source checks
         env:
           GH_TOKEN: ${{ github.token }}
-          SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
           SYNC_ENABLED: ${{ vars.SUNBIRD_UPSTREAM_SYNC_ENABLED }}
         run: |
           set -euo pipefail

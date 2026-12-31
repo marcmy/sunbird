@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: EUPL-1.2
 import os
+import json
 import subprocess
 import tempfile
 import unittest
@@ -9,21 +10,67 @@ from unittest.mock import patch
 import upstream_sync as sync
 
 class CheckTests(unittest.TestCase):
-    def test_exact_successful_push_run_only(self):
+    def test_exact_successful_dispatch_run_only(self):
         sha = "a" * 40
-        run = {"id": 3, "head_sha": sha, "head_branch": "stage", "event": "push",
-               "status": "completed", "conclusion": "success"}
-        data = [{"workflow_runs": [dict(run, id=4, event="pull_request"),
-                                    dict(run, id=5, head_sha="b"*40), run]}]
-        self.assertEqual(sync.latest_run(data, "stage", sha), run)
-        self.assertIsNone(sync.latest_run(data, "stage", "c"*40))
+        run = {"id": 3, "head_sha": sha, "head_branch": "stage", "event": "workflow_dispatch",
+               "status": "completed", "conclusion": "success", "workflow_id": 123,
+               "path": ".github/workflows/trusted.yml@stage",
+               "repository": {"full_name": sync.REPO},
+               "head_repository": {"full_name": sync.REPO}}
+        counterfeit = [
+            dict(run, id=4, event="pull_request"),
+            dict(run, id=9, event="push"),
+            dict(run, id=5, head_sha="b"*40),
+            dict(run, id=6, workflow_id=987),
+            dict(run, id=7, path=".github/workflows/counterfeit.yml@stage"),
+            dict(run, id=8, head_repository={"full_name": "other/fork"}),
+        ]
+        data = [{"workflow_runs": [*counterfeit, run]}]
+        self.assertEqual(sync.latest_run(data, "stage", sha, 123, "trusted.yml"), run)
+        self.assertIsNone(sync.latest_run(data, "stage", "c"*40, 123, "trusted.yml"))
+        self.assertIsNone(sync.latest_run([{"workflow_runs": counterfeit}], "stage", sha, 123, "trusted.yml"))
 
-    def test_all_jobs_must_succeed(self):
+    def test_all_jobs_must_succeed_from_exact_run(self):
         names = ("source", "audit")
-        job = {"id": 1, "name": "source", "status": "completed", "conclusion": "success"}
-        self.assertEqual(sync.job_state([job], names), (["audit"], []))
-        self.assertEqual(sync.job_state([job, dict(job, id=2, name="audit", conclusion="skipped")], names), ([], ["audit"]))
-        self.assertEqual(sync.job_state([job, dict(job, id=2, name="audit")], names), ([], []))
+        sha = "a"*40
+        job = {"id": 1, "name": "source", "status": "completed", "conclusion": "success",
+               "run_id": 3, "head_sha": sha}
+        self.assertEqual(sync.job_state([job], names, 3, sha), (["audit"], []))
+        self.assertEqual(sync.job_state([job, dict(job, id=2, name="audit", conclusion="skipped")], names, 3, sha), ([], ["audit"]))
+        self.assertEqual(sync.job_state([job, dict(job, id=2, name="audit")], names, 3, sha), ([], []))
+        self.assertEqual(sync.job_state([job, dict(job, id=2, name="audit", run_id=5)], names, 3, sha), (["audit"], []))
+        self.assertEqual(sync.job_state([job, dict(job, id=2, name="audit", head_sha="b"*40)], names, 3, sha), (["audit"], []))
+
+    def test_dispatch_and_validation_are_bound_to_trusted_identity(self):
+        sha = "a"*40
+        calls = []
+        workflow = "trusted.yml"
+        run = {"id": 3, "head_sha": sha, "head_branch": "stage", "event": "workflow_dispatch",
+               "status": "completed", "conclusion": "success", "workflow_id": 123,
+               "path": ".github/workflows/trusted.yml@stage", "run_attempt": 1,
+               "repository": {"full_name": sync.REPO}, "head_repository": {"full_name": sync.REPO}}
+        def fake_gh(*args, **kwargs):
+            calls.append(args)
+            if args == ("api", f"repos/{sync.REPO}/actions/workflows/{workflow}"):
+                return json.dumps({"id": 123, "path": ".github/workflows/trusted.yml", "state": "active"})
+            if args[:2] == ("workflow", "run"):
+                self.assertEqual(args, ("workflow", "run", "123", "--repo", sync.REPO, "--ref", "stage"))
+                return ""
+            if f"repos/{sync.REPO}/actions/workflows/123/runs" in args:
+                if not any(call[:2] == ("workflow", "run") for call in calls):
+                    return ""
+                return json.dumps(run)
+            if f"repos/{sync.REPO}/actions/runs/3/attempts/1/jobs?per_page=100" in args:
+                return json.dumps({"id": 8, "name": "source", "status": "completed",
+                    "conclusion": "success", "run_id": 3, "head_sha": sha})
+            self.fail(f"Unexpected API call: {args}")
+        with patch.object(sync, "VALIDATION", {workflow: ("source",)}), patch.object(sync, "gh", side_effect=fake_gh):
+            sync.wait_for_validation("stage", sha, timeout=0)
+            sync.wait_for_validation("stage", sha, timeout=0)
+        self.assertEqual(sum(call[:2] == ("workflow", "run") for call in calls), 1)
+
+    def test_windows_source_gate_required(self):
+        self.assertIn("Windows x64 source checks", sync.VALIDATION["fork-source-ci.yml"])
 
 class GitTests(unittest.TestCase):
     def setUp(self):
@@ -109,6 +156,21 @@ class GitTests(unittest.TestCase):
             staged = sync.stage(second, self.base, self.source, env)
             self.assertEqual(staged, candidate)
             self.assertEqual(wait.call_args.args[1], candidate)
+
+    def test_stage_rejects_candidate_added_workflow(self):
+        remote = Path(self.tmp.name) / "stage.git"
+        self.git("init", "--bare", "-q", str(remote))
+        self.git("remote", "add", "origin", str(remote))
+        candidate, _ = sync.prepare_merge(self.base, self.source)
+        self.write(".github/workflows/counterfeit.yml", "name: counterfeit")
+        self.git("add", ".github/workflows/counterfeit.yml")
+        tree = self.git("write-tree")
+        counterfeit = self.git("commit-tree", tree, "-p", self.base, "-p", self.source,
+                               "-m", "Candidate with counterfeit workflow")
+        ref = f"refs/heads/sync/validated/{self.base}-{self.source}"
+        with self.assertRaises(subprocess.CalledProcessError):
+            sync.stage(counterfeit, self.base, self.source, dict(os.environ))
+        self.assertIsNone(sync.remote_tip(ref))
 
     def test_stage_mutation_stops_before_promotion(self):
         remote = Path(self.tmp.name) / "stage.git"

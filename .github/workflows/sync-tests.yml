@@ -6,7 +6,6 @@ on:
       - main
       - 'sync/validated/**'
       - 'upstream-conflict/main/**'
-      - 'maintenance/upstream-sync'
   pull_request:
     branches: [main]
   workflow_dispatch:

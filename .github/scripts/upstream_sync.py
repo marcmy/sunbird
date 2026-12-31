@@ -13,7 +13,7 @@ UPSTREAM_URL = "https://github.com/sunbird-tools/sunbird.git"
 UPSTREAM_REF = "refs/heads/main"
 PROTECTED_PATHS = (".github",)
 VALIDATION = {
-    "fork-source-ci.yml": ("Source checks",),
+    "fork-source-ci.yml": ("Source checks", "Windows x64 source checks"),
     "fork-security.yml": ("Dependency audit", "Workflow and secret scan"),
     "codeql.yml": ("Analyze (rust)", "Analyze (actions)", "Analyze (javascript-typescript)", "Analyze (python)"),
     "sync-tests.yml": ("Upstream sync tests",),
@@ -92,16 +92,23 @@ def conflict_candidate(base, source):
     git("diff", "--exit-code", base, candidate, "--", *PROTECTED_PATHS)
     return candidate
 
-def latest_run(pages, branch, sha):
+def latest_run(pages, branch, sha, workflow_id, workflow):
+    path = f".github/workflows/{workflow}"
     candidates = [run for page in pages for run in page["workflow_runs"]
-                  if run["head_sha"] == sha and run["head_branch"] == branch and run["event"] == "push"]
+                  if run["head_sha"] == sha and run["head_branch"] == branch
+                  and run["event"] == "workflow_dispatch"
+                  and run["workflow_id"] == workflow_id
+                  and run["path"].split("@", 1)[0] == path
+                  and (run.get("repository") or {}).get("full_name") == REPO
+                  and (run.get("head_repository") or {}).get("full_name") == REPO]
     return max(candidates, key=lambda run: run["id"], default=None)
 
-def job_state(jobs, required):
+def job_state(jobs, required, run_id, sha):
     latest = {}
     for job in jobs:
         name = job["name"]
-        if name in required and (name not in latest or job["id"] > latest[name]["id"]):
+        if (name in required and job["run_id"] == run_id and job["head_sha"] == sha
+                and (name not in latest or job["id"] > latest[name]["id"])):
             latest[name] = job
     pending, failed = [], []
     for name in required:
@@ -112,16 +119,40 @@ def job_state(jobs, required):
             failed.append(name)
     return pending, failed
 
+def paged_records(endpoint, field, *args):
+    # --jq emits one JSON object per record and works on older gh releases as
+    # well as new ones. Avoid --slurp, which requires a newer gh.
+    result = gh("api", "--paginate", "--jq", f".{field}[]", endpoint, *args)
+    return [json.loads(line) for line in result.splitlines() if line.strip()]
+
+def get_workflow_ids():
+    identifiers = {}
+    for workflow in VALIDATION:
+        detail = json.loads(gh("api", f"repos/{REPO}/actions/workflows/{workflow}"))
+        if detail["path"] != f".github/workflows/{workflow}" or detail["state"] != "active":
+            raise RuntimeError(f"Trusted workflow {workflow} missing or inactive.")
+        identifiers[workflow] = detail["id"]
+    return identifiers
+
+def workflow_run(workflow, identifier, branch, sha):
+    runs = paged_records(f"repos/{REPO}/actions/workflows/{identifier}/runs", "workflow_runs",
+        "--method", "GET", "-f", "event=workflow_dispatch", "-f", f"branch={branch}",
+        "-f", f"head_sha={sha}", "-f", "per_page=100")
+    return latest_run([{"workflow_runs": runs}], branch, sha, identifier, workflow)
+
 def wait_for_validation(branch, sha, timeout=45*60, interval=30):
     deadline = time.monotonic() + timeout
+    identifiers = get_workflow_ids()
+    # Built-in GITHUB_TOKEN pushes suppress push events. Dispatch only
+    # the trusted source workflows on the exact staged branch, resuming
+    # previous launches for the same SHA when a run already exists.
+    for workflow, identifier in identifiers.items():
+        if not workflow_run(workflow, identifier, branch, sha):
+            gh("workflow", "run", str(identifier), "--repo", REPO, "--ref", branch)
     while True:
         pending = []
         for workflow, required in VALIDATION.items():
-            pages = json.loads(gh("api", "--paginate", "--slurp", "--method", "GET",
-                f"repos/{REPO}/actions/workflows/{workflow}/runs",
-                "-f", "event=push", "-f", f"branch={branch}", "-f", f"head_sha={sha}",
-                "-f", "per_page=100"))
-            run = latest_run(pages, branch, sha)
+            run = workflow_run(workflow, identifiers[workflow], branch, sha)
             if not run or run["status"] != "completed":
                 pending.append(workflow)
                 continue
@@ -129,15 +160,15 @@ def wait_for_validation(branch, sha, timeout=45*60, interval=30):
                 raise RuntimeError(f"{workflow} failed on staged candidate.")
             # Successful workflows may contain skipped matrix jobs. Every named
             # source/security gate must independently finish with success.
-            job_pages = json.loads(gh("api", "--paginate", "--slurp",
-                f"repos/{REPO}/actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?per_page=100"))
-            jobs = [job for page in job_pages for job in page["jobs"]]
-            missing, failed = job_state(jobs, required)
+            jobs = paged_records(
+                f"repos/{REPO}/actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?per_page=100",
+                "jobs")
+            missing, failed = job_state(jobs, required, run["id"], sha)
             if failed:
                 raise RuntimeError(f"{workflow} unsuccessful required jobs: {failed}")
             pending.extend(missing)
         if not pending:
-            note("All required push workflows and jobs passed on " + sha)
+            note("All required dispatched workflows and jobs passed on " + sha)
             return
         if time.monotonic() >= deadline:
             raise RuntimeError(f"Timed out waiting for required validation: {pending}")
@@ -156,6 +187,7 @@ def publish(candidate, base, ref):
 def stage(candidate, base, source, env):
     ref = f"refs/heads/sync/validated/{base}-{source}"
     expected_tree = git("rev-parse", f"{candidate}^{{tree}}")
+    verify_candidate(candidate, base, source, expected_tree)
     existing = remote_tip(ref)
     if existing:
         git("fetch", "--no-tags", "origin", ref)
@@ -194,16 +226,20 @@ def open_conflict_pr(base, source, conflicts, env):
     note(gh("pr", "create", "--repo", REPO, "--base", "main", "--head", branch,
             "--draft", "--title", "Resolve upstream merge conflicts on main",
             "--body", body, env=env))
+    # Bot PR creation/push suppresses ordinary push/PR events. Diagnostics on
+    # the upstream-based head are useful, but NOT evidence of a resolved merge.
+    # A maintainer must resolve the conflicts and review actual PR checks.
+    for identifier in get_workflow_ids().values():
+        gh("workflow", "run", str(identifier), "--repo", REPO, "--ref", branch)
 
 def main():
     if os.environ.get("GITHUB_REPOSITORY") != REPO or os.environ.get("GITHUB_REF") != BASE_REF:
         raise RuntimeError("Sync runs only on the canonical fork main.")
     if os.environ.get("SYNC_ENABLED") != "true":
         raise RuntimeError("Sync is not enabled by the repository owner.")
-    token = os.environ.get("SYNC_TOKEN")
-    if not token:
-        raise RuntimeError("The restricted upstream-sync environment requires SYNC_TOKEN for real push CI.")
-    stage_env = {**os.environ, "GH_TOKEN": token}
+    if not os.environ.get("GH_TOKEN"):
+        raise RuntimeError("Sync requires the repository-scoped GITHUB_TOKEN.")
+    stage_env = os.environ.copy()
     base = git("rev-parse", "HEAD")
     if remote_tip(BASE_REF) != base:
         raise RuntimeError("Main advanced before sync.")
