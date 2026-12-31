@@ -30,7 +30,7 @@ jobs:
       - name: Check host workspace compilation
         run: nix develop --no-update-lock-file .#source-ci --command cargo check --locked --workspace --all-targets
       - name: Run standalone library unit tests (no Discord process)
-        run: nix develop --no-update-lock-file .#source-ci --command cargo test --locked --lib -p phoenix-icon -p phoenix-wire -p phoenix-themes -p sunbird-sdk-macros
+        run: nix develop --no-update-lock-file .#source-ci --command cargo test --locked --lib -p phoenix-icon -p phoenix-wire -p phoenix-themes -p sunbird-sdk-macros -p stand-in
       - name: Verify plugin manifest and lock consistency
         run: nix develop --no-update-lock-file .#source-ci --command cargo metadata --locked --manifest-path plugins/Cargo.toml --format-version 1 >/dev/null
       - name: Offline translation plugin regression (synthetic gateway and mocked HTTP)
