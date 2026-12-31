@@ -48,11 +48,44 @@ pub(super) fn render_tab(b: &Builder, mut root: RawDiv) -> RawDiv {
       );
       root = b.push_div(root, b.push_div(card, switch));
    }
+   #[cfg(all(windows, x86_desktop))]
+   {
+      root = heading(b, root, "Performance");
+      root = b.push_div(root, performance_card(b));
+   }
    root = heading(b, root, "Startup");
    root = b.push_div(root, startup_card(b));
    root = heading(b, root, "Appearance");
    root = b.push_div(root, appearance_card(b));
    root
+}
+
+/// Optional UI compositor pacing, independent of voice and stream settings.
+#[cfg(all(windows, x86_desktop))]
+fn performance_card(b: &Builder) -> RawDiv {
+   let config = crate::config::load();
+   let card = b.card(12.0, 16.0, 8.0, 0.20);
+   let card = b.push_div(
+      card,
+      b.switch_row(
+         "sunbird-limit-foreground-fps",
+         "Limit foreground UI to 60 FPS",
+         Some("Experimental. Reduces rendering frequency while Discord is focused. Requires restart."),
+         config.limit_foreground_fps,
+         Action::SetPerformanceSetting(|config, on| config.limit_foreground_fps = on),
+      ),
+   );
+   let card = b.push_div(card, b.divider());
+   b.push_div(
+      card,
+      b.switch_row(
+         "sunbird-limit-background-fps",
+         "Limit background UI to 30 FPS",
+         Some("Experimental. Reduces rendering frequency while another app is focused. Requires restart."),
+         config.limit_background_fps,
+         Action::SetPerformanceSetting(|config, on| config.limit_background_fps = on),
+      ),
+   )
 }
 
 /// A muted heading above a card, so a long tab reads as groups.

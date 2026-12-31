@@ -69,6 +69,8 @@ mod folder_toggle;
 #[cfg(x86_desktop)] mod folds;
 mod forward;
 mod frames;
+#[cfg(all(windows, x86_desktop))]
+mod frame_pacing;
 mod gateway_send;
 mod gif_menu;
 #[cfg(any(x86_desktop, arm64_desktop))]
@@ -737,6 +739,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("gpui_theme", || gpui_theme::install(&image, &ix));
    feature("element_rules", || elements::install(&image, &ix));
    feature("window_frames", || frames::install(&ix));
+   #[cfg(all(windows, x86_desktop))]
+   feature("frame_pacing", || frame_pacing::install(home));
    feature("os_redraw", || Os::install(&image, &ix));
    #[cfg(target_os = "macos")]
    feature("krisp", || krisp::install(&image));
