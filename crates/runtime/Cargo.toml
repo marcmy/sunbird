@@ -31,6 +31,9 @@ rquickjs = { features = [ "bindgen" ], workspace = true }
 [target."cfg(unix)".dependencies]
 libc = { workspace = true }
 
+[dev-dependencies]
+wasm-encoder = "0.264"
+
 [features]
 # Use bundled SQLite for the read-only Phoenix cache as well. Android uses JNI there.
 sqlite = []
