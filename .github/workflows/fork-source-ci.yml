@@ -47,6 +47,37 @@ jobs:
           nix develop --no-update-lock-file .#source-ci --command cargo build --locked --profile dev-fast -p plugin-pack
           nix develop --no-update-lock-file .#source-ci --command target/dev-fast/plugin-pack --dev plugins/translate --out "$SUNBIRD_PLUGINS"
           nix develop --no-update-lock-file .#source-ci --command cargo test --locked --profile dev-fast -p plugin-harness --test plugins translate:: -- --test-threads=1
+      - name: Offline QoL plugin regressions (synthetic gateway and mocked Discord)
+        run: |
+          export SUNBIRD_EVENTS="$RUNNER_TEMP/qol-offline/events"
+          export SUNBIRD_PLUGINS="$RUNNER_TEMP/qol-offline/plugins"
+          export SUNBIRD_STAND_IN="$GITHUB_WORKSPACE/target/release/libstand_in.so"
+          export SUNBIRD_REQUIRE_SUPPORTED=1
+          export SUNBIRD_PACK_LOCKED=1
+          mkdir -p "$SUNBIRD_EVENTS" "$SUNBIRD_PLUGINS"
+          printf '%s\n' MESSAGE_CREATE MESSAGE_UPDATE MESSAGE_DELETE READY READY_SUPPLEMENTAL PRESENCE_UPDATE > "$SUNBIRD_EVENTS/linux.events"
+          # Reuse the stand-in and plugin-pack built by the preceding synthetic test.
+          nix develop --no-update-lock-file .#source-ci --command target/dev-fast/plugin-pack --dev \
+            plugins/better-chat-copy plugins/copy-attachment-links plugins/copy-code-blocks \
+            plugins/copy-message-timestamp --out "$SUNBIRD_PLUGINS"
+          # Require every expected test to be present before running the synthetic bodies.
+          for spec in better_chat_copy:2 copy_attachment_links:1 copy_code_blocks:2 copy_message_timestamp:1; do
+            module="${spec%:*}"
+            expected_count="${spec#*:}"
+            listed="$(nix develop --no-update-lock-file .#source-ci --command cargo test --locked --profile dev-fast -p plugin-harness --test plugins "$module::" -- --list)"
+            count="$(printf '%s\n' "$listed" | grep -c "^$module::.*: test$" || true)"
+            test "$count" -eq "$expected_count"
+            nix develop --no-update-lock-file .#source-ci --command cargo test --locked --profile dev-fast -p plugin-harness --test plugins "$module::" -- --test-threads=1
+          done
+      - name: Native QoL helper and migration synthetic tests
+        run: |
+          for file in plugins/better-chat-copy/src/transcript.rs \
+            plugins/copy-message-timestamp/src/timestamp.rs plugins/copy-attachment-links/src/links.rs \
+            plugins/copy-code-blocks/src/blocks.rs; do
+            nix develop --no-update-lock-file .#source-ci --command rustc --edition=2024 --test "$file" -o "$RUNNER_TEMP/qol-helper-test"
+            "$RUNNER_TEMP/qol-helper-test"
+          done
+          PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-vencord-settings-dry-run.py
       - name: Run standalone updater tests when the independent crate is present
         run: |
           if test -e tools/update-core/Cargo.toml || test -e tools/update-core/Cargo.lock; then
