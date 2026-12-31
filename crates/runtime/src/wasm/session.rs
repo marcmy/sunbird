@@ -431,6 +431,11 @@ impl Session {
       if let (Some(started), Some(profile)) = (profile_started, guest.profile.as_deref_mut()) {
          profile.record(Phase::Async, started.elapsed(), cpu);
       }
+      DIAG_DRIVES.fetch_add(1, Ordering::Relaxed);
+      if self.scheduled.load(Ordering::Acquire) {
+         DIAG_SELF_WAKES.fetch_add(1, Ordering::Relaxed);
+      }
+      DIAG_IN_FLIGHT.store(self.in_flight.load(Ordering::Acquire), Ordering::Relaxed);
       match polled {
          Poll::Ready(Err(err)) => Some(err),
          Poll::Ready(Ok(())) | Poll::Pending => {
@@ -714,6 +719,10 @@ pub(crate) struct Exec {
 /// Counts every executor pass and pool job, so [`settled`] can tell that
 /// nothing ran while it looked.
 static WORK: AtomicU64 = AtomicU64::new(0);
+// Temporary diagnostic counters for the synthetic harness. No plugin data.
+static DIAG_DRIVES: AtomicU64 = AtomicU64::new(0);
+static DIAG_SELF_WAKES: AtomicU64 = AtomicU64::new(0);
+static DIAG_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 
 static EXEC: OnceLock<Exec> = OnceLock::new();
 
@@ -834,11 +843,27 @@ fn settled() -> bool {
 #[must_use]
 pub fn settle(limit: Duration) -> bool {
    let deadline = Instant::now() + limit;
+   let work_start = WORK.load(Ordering::Acquire);
+   let drives_start = DIAG_DRIVES.load(Ordering::Relaxed);
+   let wakes_start = DIAG_SELF_WAKES.load(Ordering::Relaxed);
    loop {
       if settled() {
          return true;
       }
       if Instant::now() >= deadline {
+         if let Some(exec) = exec() {
+            eprintln!(
+               "synthetic settle diagnostic: work_delta={}, drive_delta={}, wake_delta={}, last_in_flight={}, ready={}, busy={}, io_idle={}, responses_idle={}",
+               WORK.load(Ordering::Acquire).wrapping_sub(work_start),
+               DIAG_DRIVES.load(Ordering::Relaxed).wrapping_sub(drives_start),
+               DIAG_SELF_WAKES.load(Ordering::Relaxed).wrapping_sub(wakes_start),
+               DIAG_IN_FLIGHT.load(Ordering::Relaxed),
+               lock(&exec.ready).len(),
+               exec.busy.load(Ordering::Acquire),
+               IO.idle(),
+               RESPONSES.idle(),
+            );
+         }
          return false;
       }
       thread::sleep(Duration::from_micros(200));
