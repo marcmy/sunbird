@@ -94,6 +94,22 @@ pub fn begin(home: &Path) {
       .spawn(move || watch(streak));
 }
 
+/// Before `begin` consumes the marker, optional early Windows hooks must not
+/// run on a recovery start. Unreadable markers are treated conservatively.
+#[cfg(all(windows, x86_desktop))]
+pub fn recovery_pending(home: &Path) -> bool {
+   if home.join(ASKED_FILE).try_exists().unwrap_or(true) {
+      return true;
+   }
+   match std::fs::read_to_string(home.join(STREAK_FILE)) {
+      Ok(text) => text
+         .trim()
+         .parse::<u32>()
+         .map_or(true, |streak| streak >= LIMIT),
+      Err(err) => err.kind() != std::io::ErrorKind::NotFound,
+   }
+}
+
 /// Why plugins are off this start, if they are.
 pub fn reason() -> Option<Reason> {
    REASON.get().copied()
@@ -175,4 +191,34 @@ unsafe extern "C" fn _exit(code: c_int) -> ! {
    }
    // SAFETY: the caller's own exit.
    unsafe { _Exit(code) }
+}
+
+#[cfg(all(test, windows, x86_desktop))]
+mod pacing_tests {
+   use super::*;
+
+   #[test]
+   fn recovery_marker_disables_optional_early_hooks() {
+      let home = std::env::temp_dir().join(format!(
+         "sunbird-pacing-recovery-{}-{}",
+         std::process::id(),
+         std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+      ));
+      std::fs::create_dir(&home).unwrap();
+      assert!(!recovery_pending(&home));
+      std::fs::write(home.join(STREAK_FILE), "1").unwrap();
+      assert!(!recovery_pending(&home));
+      std::fs::write(home.join(STREAK_FILE), "2").unwrap();
+      assert!(recovery_pending(&home));
+      std::fs::write(home.join(STREAK_FILE), "invalid").unwrap();
+      assert!(recovery_pending(&home));
+      std::fs::remove_file(home.join(STREAK_FILE)).unwrap();
+      std::fs::write(home.join(ASKED_FILE), "").unwrap();
+      assert!(recovery_pending(&home));
+      assert!(home.join(ASKED_FILE).exists());
+      std::fs::remove_dir_all(home).unwrap();
+   }
 }

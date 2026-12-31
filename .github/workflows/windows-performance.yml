@@ -1,0 +1,53 @@
+name: Windows performance checks
+on:
+  pull_request:
+    paths:
+      - 'crates/runtime-desktop/**'
+      - 'crates/hook/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/windows-performance.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: windows-performance-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  source-checks:
+    name: Windows performance source checks
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify exact checked-out commit
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
+          rustup override set stable-x86_64-pc-windows-msvc
+          rustc --version
+          if (Test-Path 'C:\Program Files\LLVM\bin\clang-cl.exe') {
+            'C:\Program Files\LLVM\bin' >> $env:GITHUB_PATH
+            'LIBCLANG_PATH=C:\Program Files\LLVM\bin' >> $env:GITHUB_ENV
+          }
+          else { throw 'LLVM clang-cl is required for the upstream sunhook build' }
+      - name: Standalone pacing policy tests
+        run: |
+          rustc --edition=2024 --test crates/runtime-desktop/src/frame_pacing/policy.rs -o "$env:RUNNER_TEMP\pacing-tests.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$env:RUNNER_TEMP\pacing-tests.exe"
+      - name: Check integrated Windows source and tests
+        run: cargo check --locked -p phoenix-runtime-desktop --tests
+      - name: Run integrated pacing, config, and recovery tests
+        run: |
+          foreach ($filter in @('frame_pacing::policy::tests', 'config::tests', 'safe_mode::pacing_tests')) {
+            cargo test --locked -p phoenix-runtime-desktop --lib $filter
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }

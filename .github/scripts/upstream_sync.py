@@ -42,6 +42,9 @@ VALIDATION = {
     "fork-security.yml": ("Dependency audit", "Workflow and secret scan"),
     "codeql.yml": ("Analyze (rust)", "Analyze (actions)", "Analyze (javascript-typescript)", "Analyze (python)"),
     "sync-tests.yml": ("Upstream sync tests",),
+    "update-core.yml": ("Synthetic update core (ubuntu-latest)", "Synthetic update core (windows-latest)"),
+    "wasm-profile-checks.yml": ("WASM profile source checks",),
+    "windows-performance.yml": ("Windows performance source checks",),
 }
 GIT_ARGS = (
     "-c", "core.hooksPath=/dev/null",
