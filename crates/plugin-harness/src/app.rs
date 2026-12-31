@@ -3446,7 +3446,12 @@ pub fn run_with_settings(
       let session = Session::start_with_storage(&paths, host, &plugin, storage, settings, scripts)
          .unwrap_or_else(|err| panic!("{err}"));
       match session.state().unwrap_or_else(|err| panic!("{err}")) {
-         PluginState::Unsupported { .. } => {},
+         PluginState::Unsupported { .. } => {
+            assert!(
+               env::var_os("SUNBIRD_REQUIRE_SUPPORTED").is_none(),
+               "{plugin} is unsupported on the required synthetic fixture ({host})"
+            );
+         },
          PluginState::On => {
             body(&App { session, host });
 

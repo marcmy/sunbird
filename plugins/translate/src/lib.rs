@@ -1,9 +1,6 @@
-use std::{
-   cell::{
-      Cell,
-      RefCell,
-   },
-   collections::HashMap,
+use std::cell::{
+   Cell,
+   RefCell,
 };
 
 use sunbird::plugin::{
@@ -17,6 +14,7 @@ use sunbird::plugin::{
       Method as HttpMethod,
       Request as HttpRequest,
       fetch,
+      fetch_with_redirects,
    },
    log::{
       Level,
@@ -50,7 +48,7 @@ use sunbird_sdk::{
 
 #[derive(Clone, Copy, sunbird_sdk::Choice)]
 enum Service {
-   #[choice(value = "google", label = "Google Translate")]
+   #[choice(value = "google", label = "Google Cloud Translation (own API key)")]
    Google,
    #[choice(value = "kagi", label = "Kagi, standard quality")]
    Kagi,
@@ -90,11 +88,27 @@ struct Options {
    #[setting(
       key = "service",
       title = "Service",
-      description = "New messages go only to this service. Translate in the message menu uses \
-                     Google when Kagi has no token or runs out of quota",
+      description = "Messages are sent only to the selected service. Google Cloud requires your own \
+                     API key and may bill your Google Cloud project",
       default = Service::Google
    )]
    service:      Service,
+   #[setting(
+      key = "googleApiKey",
+      title = "Google Cloud API key",
+      description = "Your own key restricted to Cloud Translation API (Basic v2). Requests may be billed. \
+                     Google is unavailable where redirects cannot be refused safely, including iOS",
+      default = "",
+      secret
+   )]
+   google_api_key: String,
+   #[setting(
+      key = "googleAutomatic",
+      title = "Allow automatic Google Cloud translation",
+      description = "Opt in to potentially billed requests for new messages in listed channels and servers",
+      default = false
+   )]
+   google_automatic: bool,
    #[setting(
       key = "kagiToken",
       title = "Kagi session token",
@@ -112,29 +126,34 @@ struct Options {
    hover_button: bool,
 }
 
-const GOOGLE_KEY: &str = "AIzaSyDLEeFI5OtFBwYBIoK_jj5m32rZK5CkCXA";
 const MAX_NOTES: usize = 512;
 /// New messages from listed servers outside the listed channels translated at
 /// once. The rest are skipped, so a busy server never holds the callbacks
 /// listed channels need.
 const MAX_UNLISTED: usize = 4;
 
-#[derive(sunbird_sdk::FromJson)]
-struct SupportedLanguages {
-   #[json(rename = "sourceLanguages", default)]
-   source_languages: Vec<SourceLanguage>,
-}
-
-#[derive(sunbird_sdk::FromJson)]
-struct SourceLanguage {
-   language: String,
-   name:     String,
+#[derive(sunbird_sdk::ToJson)]
+struct GoogleBody {
+   q: Vec<String>,
+   target: String,
+   format: String,
 }
 
 #[derive(sunbird_sdk::FromJson)]
 struct GoogleResponse {
-   translation:     String,
-   #[json(rename = "sourceLanguage")]
+   data: GoogleData,
+}
+
+#[derive(sunbird_sdk::FromJson)]
+struct GoogleData {
+   translations: Vec<GoogleTranslation>,
+}
+
+#[derive(sunbird_sdk::FromJson)]
+struct GoogleTranslation {
+   #[json(rename = "translatedText")]
+   translated_text: String,
+   #[json(rename = "detectedSourceLanguage")]
    source_language: String,
 }
 
@@ -171,7 +190,6 @@ struct Translation {
 
 thread_local! {
    static NOTES: RefCell<Vec<(u64, String)>> = const { RefCell::new(Vec::new()) };
-   static LANGUAGE_NAMES: RefCell<Option<HashMap<String, String>>> = const { RefCell::new(None) };
    static DECORATOR: RefCell<Option<Decorator>> = const { RefCell::new(None) };
    static HOOKS: RefCell<Option<Subscription>> = const { RefCell::new(None) };
    static ACTION: RefCell<Option<Action>> = const { RefCell::new(None) };
@@ -270,87 +288,65 @@ fn base_language(code: &str) -> String {
    code.split('-').next().unwrap_or(code).to_ascii_lowercase()
 }
 
-async fn language_names() -> HashMap<String, String> {
-   if let Some(map) = LANGUAGE_NAMES.with_borrow(|map| map.clone()) {
-      return map;
+/// Cloud Translation Basic v2: POST plain text and keep the API key out
+/// of the URL. The host must refuse all redirects; a platform that cannot
+/// guarantee this refuses the request instead of exposing the key.
+async fn google(key: &str, text: &str, target: &str) -> Result<Translation, String> {
+   if key.is_empty() {
+      return Err("Google Cloud is selected without an API key".to_owned());
    }
-   let response = fetch(HttpRequest {
-      method:  HttpMethod::Get,
-      url:     format!("https://translate-pa.googleapis.com/v1/supportedLanguages?client=gtx&display_language=en&key={GOOGLE_KEY}"),
-      headers: vec![],
-      body:    None,
-   })
-   .await;
-   let Ok(response) = response else {
-      return HashMap::new();
-   };
-   let body = String::from_utf8_lossy(&response.body);
-   let Some(parsed) = SupportedLanguages::parse(&body) else {
-      return HashMap::new();
-   };
-   let map = parsed
-      .source_languages
-      .into_iter()
-      .map(|entry| (entry.language, entry.name))
-      .collect::<HashMap<_, _>>();
-   LANGUAGE_NAMES.with_borrow_mut(|slot| *slot = Some(map.clone()));
-   map
-}
-
-async fn language_name(code: &str) -> String {
-   let map = language_names().await;
-   map.get(code).cloned().unwrap_or_else(|| code.to_owned())
-}
-
-async fn google(text: &str, target: &str) -> Result<Translation, String> {
-   let query = [
-      ("params.client", "gtx"),
-      ("dataTypes", "TRANSLATION"),
-      ("key", GOOGLE_KEY),
-      ("query.sourceLanguage", "auto"),
-      ("query.targetLanguage", target),
-      ("query.text", text),
-   ]
-   .iter()
-   .map(|(name, value)| format!("{name}={}", url_encode(value)))
-   .collect::<Vec<_>>()
-   .join("&");
-   let response = fetch(HttpRequest {
-      method:  HttpMethod::Get,
-      url:     format!("https://translate-pa.googleapis.com/v1/translate?{query}"),
-      headers: vec![],
-      body:    None,
-   })
-   .await?;
+   // HTTP header values must not contain controls or whitespace.
+   if !key.bytes().all(|byte| byte.is_ascii_graphic()) {
+      return Err("Google Cloud API key has invalid characters".to_owned());
+   }
+   let body = GoogleBody {
+      q: vec![text.to_owned()],
+      target: target.to_owned(),
+      format: "text".to_owned(),
+   }
+   .to_json();
+   let response = fetch_with_redirects(
+      HttpRequest {
+         method: HttpMethod::Post,
+         url: "https://translation.googleapis.com/language/translate/v2".to_owned(),
+         headers: vec![
+            ("Content-Type".to_owned(), "application/json".to_owned()),
+            ("x-goog-api-key".to_owned(), key.to_owned()),
+         ],
+         body: Some(body.into_bytes()),
+      },
+      vec![],
+   )
+   .await
+   .map_err(|_| "Google Cloud request failed (redirects are not allowed)".to_owned())?;
    if response.status != 200 {
-      return Err(format!("Google answered {}", response.status));
+      return Err(format!("Google Cloud answered {}", response.status));
    }
    let body = String::from_utf8_lossy(&response.body);
    let Some(parsed) = GoogleResponse::parse(&body) else {
-      return Err("Google answered something that is not JSON".to_owned());
+      return Err("Google Cloud answered something that is not a translation".to_owned());
    };
-   let label = language_name(&parsed.source_language).await;
+   let [entry]: [GoogleTranslation; 1] = parsed
+      .data
+      .translations
+      .try_into()
+      .map_err(|_| "Google Cloud answered with the wrong number of translations".to_owned())?;
+   // No second, potentially billed language-name request.
    Ok(Translation {
-      text: parsed.translation,
-      from: parsed.source_language,
-      label,
+      text: entry.translated_text,
+      label: entry.source_language.clone(),
+      from: entry.source_language,
    })
 }
 
-/// Translates through Kagi. With `fallback`, a spent quota goes to Google.
-async fn kagi(
-   token: &str,
-   best: bool,
-   text: &str,
-   target: &str,
-   fallback: bool,
-) -> Result<Translation, String> {
+/// Translates through the selected Kagi model, with no service fallback.
+async fn kagi(token: &str, best: bool, text: &str, target: &str) -> Result<Translation, String> {
    let body = KagiBody {
-      text:            text.to_owned(),
-      source_lang:     "auto".to_owned(),
-      target_lang:     target.to_owned(),
+      text: text.to_owned(),
+      source_lang: "auto".to_owned(),
+      target_lang: target.to_owned(),
       skip_definition: true,
-      model:           if best {
+      model: if best {
          "best".to_owned()
       } else {
          "standard".to_owned()
@@ -358,27 +354,21 @@ async fn kagi(
    }
    .to_json();
    let response = fetch(HttpRequest {
-      method:  HttpMethod::Post,
-      url:     format!(
+      method: HttpMethod::Post,
+      url: format!(
          "https://translate.kagi.com/api/translate?token={}",
          url_encode(token)
       ),
       headers: vec![("Content-Type".to_owned(), "application/json".to_owned())],
-      body:    Some(body.into_bytes()),
+      body: Some(body.into_bytes()),
    })
-   .await?;
+   .await
+   .map_err(|_| "Kagi request failed".to_owned())?;
    match response.status {
       200 => {},
-      429 if fallback => {
-         write(Level::Warn, "Kagi quota exceeded, using Google");
-         return google(text, target).await;
-      },
       429 => return Err("Kagi quota exceeded".to_owned()),
       401 | 403 => return Err("Kagi rejected the session token".to_owned()),
-      status => {
-         let text = String::from_utf8_lossy(&response.body).into_owned();
-         return Err(format!("Kagi answered {status}: {text}"));
-      },
+      status => return Err(format!("Kagi answered {status}")),
    }
    let body = String::from_utf8_lossy(&response.body);
    let Some(parsed) = KagiResponse::parse(&body) else {
@@ -386,8 +376,8 @@ async fn kagi(
    };
    let detected = parsed.detected_language;
    Ok(Translation {
-      text:  parsed.translation,
-      from:  detected
+      text: parsed.translation,
+      from: detected
          .as_ref()
          .map(|lang| lang.iso.clone())
          .unwrap_or_default(),
@@ -395,31 +385,30 @@ async fn kagi(
    })
 }
 
-/// Translates through `service`. With `fallback`, Kagi without a token or
-/// quota goes to Google instead.
+/// Translates through the selected service only. Automatic Google requests
+/// require an additional explicit opt-in because previously configured channels
+/// can otherwise silently generate charges when a new API key is supplied.
 async fn translate(
    text: &str,
    target: &str,
-   service: Service,
-   token: &str,
-   fallback: bool,
+   options: &Options,
+   automatic: bool,
 ) -> Result<Translation, String> {
-   let best = match service {
-      Service::Google => return google(text, target).await,
+   let best = match options.service {
+      Service::Google => {
+         if automatic && !options.google_automatic {
+            return Err("Automatic Google Cloud translation is not enabled".to_owned());
+         }
+         return google(options.google_api_key.trim(), text, target).await;
+      },
       Service::Kagi => false,
       Service::KagiBest => true,
    };
-   if !token.trim().is_empty() {
-      return kagi(token.trim(), best, text, target, fallback).await;
-   }
-   if !fallback {
+   let token = options.kagi_token.trim();
+   if token.is_empty() {
       return Err("Kagi is selected without a session token".to_owned());
    }
-   write(
-      Level::Warn,
-      "Kagi is selected without a session token, using Google",
-   );
-   google(text, target).await
+   kagi(token, best, text, target).await
 }
 
 fn url_encode(value: &str) -> String {
@@ -460,15 +449,7 @@ async fn translate_message(id: u64, content: &str, automatic: bool) {
    let options = Options::load();
    let target = options.target.trim();
    let target = if target.is_empty() { "en" } else { target };
-   let translation = match translate(
-      content.trim(),
-      target,
-      options.service,
-      &options.kagi_token,
-      !automatic,
-   )
-   .await
-   {
+   let translation = match translate(content.trim(), target, &options, automatic).await {
       Ok(translation) => translation,
       Err(err) => {
          if !automatic {
@@ -483,7 +464,13 @@ async fn translate_message(id: u64, content: &str, automatic: bool) {
       || translation.text.trim() == content.trim()
    {
       if !automatic {
-         let name = language_name(&base_language(target)).await;
+         let name = if base_language(&translation.from) == base_language(target)
+            && !translation.label.is_empty()
+         {
+            translation.label.as_str()
+         } else {
+            target
+         };
          show_under(id, format!("Already in {name}"));
       }
       return;

@@ -1,0 +1,82 @@
+name: Fork security
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - 'sync/validated/**'
+      - 'upstream-conflict/main/**'
+      - 'upstream-review/main/**'
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  dependencies:
+    name: Dependency audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify exact checked-out commit
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '26'
+          package-manager-cache: false
+      - name: Audit Rust workspace
+        run: nix shell --no-update-lock-file --inputs-from . nixpkgs#cargo-audit --command cargo-audit audit --file Cargo.lock
+      - name: Audit plugin workspace
+        if: ${{ !cancelled() }}
+        run: nix shell --no-update-lock-file --inputs-from . nixpkgs#cargo-audit --command cargo-audit audit --file plugins/Cargo.lock
+      - name: Audit standalone updater lock when present
+        if: ${{ !cancelled() }}
+        run: |
+          if test -e tools/update-core/Cargo.toml || test -e tools/update-core/Cargo.lock; then
+            test -f tools/update-core/Cargo.toml
+            test -f tools/update-core/Cargo.lock
+            nix shell --no-update-lock-file --inputs-from . nixpkgs#cargo-audit --command cargo-audit audit --file tools/update-core/Cargo.lock
+          else
+            echo 'No standalone updater crate on this branch.'
+          fi
+      - name: Audit JavaScript lockfile (no install scripts)
+        if: ${{ !cancelled() }}
+        working-directory: frida
+        run: npm audit --package-lock-only --ignore-scripts --audit-level=moderate
+  supply-chain:
+    name: Workflow and secret scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify exact checked-out commit
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - name: Validate workflow syntax
+        run: nix shell --no-update-lock-file --inputs-from . nixpkgs#actionlint --command actionlint
+      - name: Audit workflow supply chain
+        if: ${{ !cancelled() }}
+        run: nix shell --no-update-lock-file --inputs-from . nixpkgs#zizmor --command zizmor --offline .github/workflows
+      - name: Detect secrets in checked-out source (redacted)
+        if: ${{ !cancelled() }}
+        run: |
+          report="$RUNNER_TEMP/gitleaks-redacted.json"
+          status=0
+          nix shell --no-update-lock-file --inputs-from . nixpkgs#gitleaks --command gitleaks dir --config .gitleaks.toml --ignore-gitleaks-allow --redact=100 --no-banner --report-format json --report-path "$report" . || status=$?
+          if test -s "$report"; then
+            jq -c '.[] | {File, StartLine, EndLine, RuleID}' "$report"
+            rm -f "$report"
+          fi
+          exit "$status"
+      - name: Verify locked Nix inputs
+        if: ${{ !cancelled() }}
+        run: nix flake metadata --no-update-lock-file --json >/dev/null
