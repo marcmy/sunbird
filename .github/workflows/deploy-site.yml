@@ -1,13 +1,13 @@
 name: deploy-site
-# The only workflow that deploys assets.sunbird.tools. It builds nothing: it
-# serves the latest release's site.tar.gz at the root and the prerelease-build
-# release's under /prerelease/ (scripts/assemble-site.sh), so any run
-# publishes the current state of both channels.
+# The only workflow that deploys this fork's GitHub Pages, which serves the
+# channels' assets.sunbird.tools stood in for upstream (update.rs and the
+# launcher read them at https://marcmy.github.io/sunbird/). It builds nothing:
+# it serves the latest release's site.tar.gz at the root and the
+# prerelease-build release's under /prerelease/ (scripts/assemble-site.sh), so
+# any run publishes the current state of both channels.
 #
-# Circus's release and prerelease effects (nix/publish.nu) start it once their
-# archive is attached, since a release is published before its archive is. They
-# send a repository dispatch, because their token can write contents and not
-# actions.
+# release.yml starts it once the new release's site.tar.gz is attached. It can
+# also be run by hand, since a release is published before its archive is.
 on:
   workflow_dispatch:
   repository_dispatch:
@@ -16,7 +16,6 @@ permissions:
   contents: read
 jobs:
   deploy:
-    if: github.repository == 'sunbird-tools/sunbird'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -40,6 +39,10 @@ jobs:
       - run: sh scripts/assemble-site.sh dist
         env:
           GH_TOKEN: ${{ github.token }}
+          # The channels come from this fork (assemble-site.sh reads
+          # GITHUB_REPOSITORY), but the loaders for old Discord builds were
+          # only ever released upstream, so old-loaders.sh reads them there.
+          LOADERS_REPO: sunbird-tools/sunbird
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           path: dist

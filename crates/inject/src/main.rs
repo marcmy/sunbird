@@ -109,14 +109,16 @@ mod windows {
    } else {
       "sunbird-windows-x86_64.exe"
    };
-   const SITE: &str = "https://assets.sunbird.tools";
-   /// The released launchers. Google Safe Browsing flagged the whole site for
-   /// serving them unsigned, so GitHub serves them until they are signed. A
-   /// release also carries `version.json` and the Windows loaders, for a
-   /// network whose DNS or web filter answers in the site's place.
-   const RELEASES: &str = "https://github.com/sunbird-tools/sunbird/releases/latest/download";
+   /// This fork's GitHub Pages, which serves the channels' `version.json`
+   /// and loaders (`release.yml` publishes them, deploy-site.yml arranges
+   /// the channels).
+   const SITE: &str = "https://marcmy.github.io/sunbird";
+   /// This fork's released launchers. A release also carries `version.json`
+   /// and the Windows loaders, for a network whose DNS or web filter answers
+   /// in the site's place.
+   const RELEASES: &str = "https://github.com/marcmy/sunbird/releases/latest/download";
    /// Every release's assets, in a folder named after its tag.
-   const TAGGED: &str = "https://github.com/sunbird-tools/sunbird/releases/download";
+   const TAGGED: &str = "https://github.com/marcmy/sunbird/releases/download";
    const LOADER_ASSET: &str = if cfg!(target_arch = "aarch64") {
       "phoenix-windows-aarch64.dll"
    } else {
@@ -2087,20 +2089,26 @@ mod windows {
 
          const DLL: &str = super::LOADER_ASSET;
          const EXE: &str = super::LAUNCHER_ASSET;
-         const LATEST: &str = "https://github.com/sunbird-tools/sunbird/releases/latest/download";
+         const LATEST: &str = "https://github.com/marcmy/sunbird/releases/latest/download";
 
          let stable = Origin::site(super::SITE, Channel::Stable);
-         assert_eq!(stable.manifest, "https://assets.sunbird.tools/version.json");
+         assert_eq!(stable.manifest, "https://marcmy.github.io/sunbird/version.json");
          assert_eq!(stable.launcher, format!("{LATEST}/{EXE}"));
-         assert_eq!(stable.loader, format!("https://assets.sunbird.tools/plugins/{DLL}"));
-         assert_eq!(stable.kept, "https://assets.sunbird.tools/loaders");
+         assert_eq!(
+            stable.loader,
+            format!("https://marcmy.github.io/sunbird/plugins/{DLL}")
+         );
+         assert_eq!(stable.kept, "https://marcmy.github.io/sunbird/loaders");
          assert_eq!(stable.site.as_deref(), Some(super::SITE));
 
          let pre = Origin::site(super::SITE, Channel::Prerelease);
-         assert_eq!(pre.manifest, "https://assets.sunbird.tools/prerelease/version.json");
+         assert_eq!(
+            pre.manifest,
+            "https://marcmy.github.io/sunbird/prerelease/version.json"
+         );
          assert_eq!(
             pre.launcher,
-            format!("https://assets.sunbird.tools/prerelease/plugins/{EXE}")
+            format!("https://marcmy.github.io/sunbird/prerelease/plugins/{EXE}")
          );
          assert_eq!(pre.kept, stable.kept);
 
@@ -2113,7 +2121,7 @@ mod windows {
          assert_eq!(releases.loader, format!("{LATEST}/{DLL}"));
          assert_eq!(
             format!("{}/v0.8.1/{DLL}", releases.kept),
-            format!("https://github.com/sunbird-tools/sunbird/releases/download/v0.8.1/{DLL}")
+            format!("https://github.com/marcmy/sunbird/releases/download/v0.8.1/{DLL}")
          );
          assert_eq!(releases.site, None);
       }
