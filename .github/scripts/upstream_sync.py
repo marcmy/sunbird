@@ -3,6 +3,7 @@
 """Stage a clean upstream merge for source-only CI; never overwrite a reviewed PR."""
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -11,7 +12,29 @@ REPO = "marcmy/sunbird"
 BASE_REF = "refs/heads/main"
 UPSTREAM_URL = "https://github.com/sunbird-tools/sunbird.git"
 UPSTREAM_REF = "refs/heads/main"
-PROTECTED_PATHS = (".github",)
+PROTECTED_PATHS = (".github", ".gitleaksignore", ".gitleaks.toml")
+# Security-sensitive surfaces are review-only regardless of merge cleanliness.
+# Broad paths are intentional; this is a safety filter, not a security audit.
+REVIEW_PREFIXES = (
+    ".cargo/", "crates/loader/", "crates/inject/", "crates/hook/",
+    "crates/sigs/", "crates/sigscan/", "crates/patcher/",
+    "crates/patcher-web/", "frida/", "nix/", "web/tools/",
+)
+REVIEW_FILES = (
+    "cargo.toml", "cargo.lock", "flake.nix", "flake.lock", "crates/platform.rs",
+    ".gitleaksignore", ".gitleaks.toml",
+    "crates/runtime/src/lib.rs", "crates/runtime-mobile/src/lib.rs",
+    "crates/runtime-desktop/src/lib.rs", "crates/runtime/src/platform.rs",
+    "scripts/sunbird-linux.sh", "scripts/sunbird-macos.sh",
+    "scripts/phoenix.nu", "scripts/site.nu", "web/discord.json",
+)
+REVIEW_TERMS = (
+    "access", "auth", "credential", "entitle", "keychain",
+    "launcher", "license", "loader", "locator", "permission", "premium",
+    "privilege", "security", "signature", "signing", "unlock", "staff", "membership",
+    "install", "release", "publish", "deploy", "distribut", "update",
+    "gitleaks", "zizmor", "codeql", "audit",
+)
 VALIDATION = {
     "fork-source-ci.yml": ("Source checks", "Windows x64 source checks"),
     "fork-security.yml": ("Dependency audit", "Workflow and secret scan"),
@@ -175,6 +198,37 @@ def wait_for_validation(branch, sha, timeout=45*60, interval=30):
         note(f"Waiting for staged checks: {pending}")
         time.sleep(interval)
 
+def changed_paths(before, after):
+    raw = subprocess.check_output(
+        ["git", "diff", "--name-only", "--no-renames", "-z", before, after, "--"])
+    return os.fsdecode(raw).split("\0")[:-1]
+
+def is_review_path(path):
+    lowered = path.casefold()
+    # Upstream automation is never taken into the candidate.
+    if lowered == ".github" or lowered.startswith(".github/"):
+        return False
+    components = lowered.split("/")
+    words = re.split(r"[^a-z0-9]+", lowered)
+    return (lowered in REVIEW_FILES
+            or "gate" in words or "gatekeeper" in words
+            or lowered.startswith(REVIEW_PREFIXES)
+            or components[-1] == "build.rs"
+            or (lowered.startswith(("crates/runtime/", "crates/runtime-desktop/", "crates/runtime-mobile/"))
+                and components[-1] in ("cargo.toml", "cargo.lock"))
+            or any(term in lowered for term in REVIEW_TERMS))
+
+def review_paths(base, source, candidate):
+    # Inspect both upstream's changed paths and the proposed merged tree.
+    # Multiple merge bases and rename/delete paths are treated conservatively.
+    common = git("merge-base", "--all", base, source).splitlines()
+    if not common:
+        raise RuntimeError("Unable to determine common ancestry for sensitive-path review.")
+    changed = set(changed_paths(base, candidate))
+    for ancestor in common:
+        changed.update(changed_paths(ancestor, source))
+    return sorted(path for path in changed if is_review_path(path))
+
 def publish(candidate, base, ref):
     if remote_tip(ref) != base:
         raise RuntimeError("Main advanced during validation; retry from its new tip.")
@@ -188,6 +242,8 @@ def stage(candidate, base, source, env):
     ref = f"refs/heads/sync/validated/{base}-{source}"
     expected_tree = git("rev-parse", f"{candidate}^{{tree}}")
     verify_candidate(candidate, base, source, expected_tree)
+    if review_paths(base, source, candidate):
+        raise RuntimeError("Security-sensitive source changes require draft review, not staging.")
     existing = remote_tip(ref)
     if existing:
         git("fetch", "--no-tags", "origin", ref)
@@ -232,6 +288,55 @@ def open_conflict_pr(base, source, conflicts, env):
     for identifier in get_workflow_ids().values():
         gh("workflow", "run", str(identifier), "--repo", REPO, "--ref", branch)
 
+def open_review_pr(base, source, candidate, paths, env):
+    branch = f"upstream-review/main/{source}-{base}"
+    ref = f"refs/heads/{branch}"
+    tree = git("rev-parse", f"{candidate}^{{tree}}")
+    verify_candidate(candidate, base, source, tree)
+    previous = remote_tip(ref)
+    if previous:
+        git("fetch", "--no-tags", "origin", ref)
+        existing = git("rev-parse", "FETCH_HEAD")
+        if existing != previous:
+            raise RuntimeError("Review ref changed during fetch.")
+        # Resume a partial run only if it is exactly the same merge tree and
+        # parents. Never overwrite a maintainer's edits.
+        verify_candidate(existing, base, source, tree)
+        candidate = existing
+    else:
+        git(*PUSH_ARGS, f"{candidate}:{ref}", env=env)
+    if remote_tip(ref) != candidate:
+        raise RuntimeError("Review ref changed.")
+    body = (
+        f"Upstream sunbird-tools/sunbird@{source} merges cleanly into main@{base}, "
+        "but changes sensitive source paths. This PR is review-only; the sync did not promote it.\n\n"
+        "Sensitive changed paths (JSON escaped):\n\n"
+        + "".join(f"    {json.dumps(path)}\n" for path in paths)
+        + "\nKeep the approved security and access behavior intact. Review independently, "
+          "with source-only CI. No packaging, installation, or release is performed."
+    )
+    note(gh("pr", "create", "--repo", REPO, "--base", "main", "--head", branch,
+            "--draft", "--title", "Review security-sensitive upstream changes", "--body", body, env=env))
+    for identifier in get_workflow_ids().values():
+        gh("workflow", "run", str(identifier), "--repo", REPO, "--ref", branch)
+
+def route_candidate(base, source, candidate, conflicts, env):
+    if conflicts:
+        open_conflict_pr(base, source, conflicts, env)
+        return
+    sensitive = review_paths(base, source, candidate)
+    if sensitive:
+        open_review_pr(base, source, candidate, sensitive, env)
+        return
+    candidate = stage(candidate, base, source, env)
+    publish(candidate, base, BASE_REF)
+    note("Promoted exact validated merge " + candidate)
+    # A GITHUB_TOKEN push does not start push workflows. Refresh only source-only
+    # checks on main; no publication, deployment, or installation workflow.
+    for workflow in VALIDATION:
+        gh("workflow", "run", workflow, "--repo", REPO, "--ref", "main")
+    # Keep validation refs for audit/retry.
+
 def main():
     if os.environ.get("GITHUB_REPOSITORY") != REPO or os.environ.get("GITHUB_REF") != BASE_REF:
         raise RuntimeError("Sync runs only on the canonical fork main.")
@@ -251,22 +356,12 @@ def main():
     existing = json.loads(gh("pr", "list", "--repo", REPO, "--state", "open", "--base", "main",
                              "--limit", "100", "--json", "number,headRefName,isCrossRepository"))
     for pr in existing:
-        if not pr["isCrossRepository"] and pr["headRefName"].startswith("upstream-conflict/main/"):
-            note(f"Existing conflict PR #{pr['number']} remains untouched; rerun sync after review.")
+        if not pr["isCrossRepository"] and pr["headRefName"].startswith(
+            ("upstream-conflict/main/", "upstream-review/main/")):
+            note(f"Existing upstream review PR #{pr['number']} remains untouched; rerun sync after review.")
             return
     candidate, conflicts = prepare_merge(base, source)
-    if conflicts:
-        open_conflict_pr(base, source, conflicts, stage_env)
-        return
-    candidate = stage(candidate, base, source, stage_env)
-    publish(candidate, base, BASE_REF)
-    note("Promoted exact validated merge " + candidate)
-    # A GITHUB_TOKEN push does not start push workflows. Refresh only source-only
-    # checks on main; no publication, deployment, or installation workflow.
-    for workflow in VALIDATION:
-        gh("workflow", "run", workflow, "--repo", REPO, "--ref", "main")
-    # Keep validation refs for audit/retry. Cleanup and recurring sync activation
-    # are deliberately separate decisions, not part of this initial workflow.
+    route_candidate(base, source, candidate, conflicts, stage_env)
 
 if __name__ == "__main__":
     try:

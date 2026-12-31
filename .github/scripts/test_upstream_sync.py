@@ -188,6 +188,74 @@ class GitTests(unittest.TestCase):
                 sync.stage(candidate, self.base, self.source, dict(os.environ))
         self.assertEqual(sync.remote_tip("refs/heads/main"), self.base)
 
+    def test_sensitive_upstream_changes_require_review(self):
+        self.git("checkout", "-q", "upstream")
+        self.write("crates/loader/src/lib.rs", "upstream loader source")
+        self.write("crates/runtime-desktop/src/lib.rs", "runtime source")
+        self.write("plugins/sample/src/entitlements.rs", "security-related source")
+        self.write(".gitleaksignore", "upstream scanner configuration")
+        self.write("plugins/sample/src/display.rs", "ordinary source")
+        self.git("add", ".")
+        self.git("commit", "-qm", "sensitive and ordinary upstream source")
+        source = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "main")
+        candidate, conflicts = sync.prepare_merge(self.base, source)
+        self.assertFalse(conflicts)
+        self.assertEqual(sync.review_paths(self.base, source, candidate), [
+            ".gitleaksignore", "crates/loader/src/lib.rs", "crates/runtime-desktop/src/lib.rs",
+            "plugins/sample/src/entitlements.rs",
+        ])
+        remote = Path(self.tmp.name) / "review.git"
+        self.git("init", "--bare", "-q", str(remote))
+        self.git("remote", "add", "origin", str(remote))
+        self.git("push", "-q", "origin", f"{self.base}:refs/heads/main")
+        calls = []
+        with (patch.object(sync, "gh", side_effect=lambda *args, **kw: calls.append(args) or "draft PR"),
+              patch.object(sync, "get_workflow_ids", return_value={"source.yml": 123})):
+            sync.route_candidate(self.base, source, candidate, conflicts, dict(os.environ))
+        ref = f"refs/heads/upstream-review/main/{source}-{self.base}"
+        self.assertEqual(sync.remote_tip(ref), candidate)
+        self.assertFalse(sync.exists(candidate, ".gitleaksignore"))
+        self.assertEqual(sync.remote_tip("refs/heads/main"), self.base)
+        self.assertIn("--draft", calls[0])
+        with self.assertRaisesRegex(RuntimeError, "require draft review"):
+            sync.stage(candidate, self.base, source, dict(os.environ))
+        self.assertIsNone(sync.remote_tip(f"refs/heads/sync/validated/{self.base}-{source}"))
+
+    def test_ordinary_changes_need_no_sensitive_review(self):
+        self.git("checkout", "-q", "upstream")
+        self.write("crates/runtime-desktop/src/render.rs", "normal UI")
+        self.write("crates/runtime-mobile/src/layout.rs", "normal UI")
+        self.write("crates/runtime/src/performance.rs", "ordinary performance")
+        self.write("crates/runtime/src/gateway.rs", "ordinary event routing")
+        self.write("plugins/sample/src/display.rs", "ordinary plugin")
+        self.write("plugins/sample/Cargo.toml", "ordinary plugin metadata")
+        self.git("add", ".")
+        self.git("commit", "-qm", "ordinary UI and plugin sources")
+        source = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "main")
+        candidate, _ = sync.prepare_merge(self.base, source)
+        self.assertEqual(sync.review_paths(self.base, source, candidate), [])
+
+    def test_sensitive_rename_and_delete_are_not_hidden(self):
+        self.git("reset", "--hard", self.root)
+        self.write("crates/inject/launch.rs", "launcher")
+        self.write("crates/sigs/locator.rs", "locator")
+        self.git("add", ".")
+        self.git("commit", "-qm", "common sensitive source")
+        base = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "-b", "new-upstream")
+        self.git("mv", "crates/inject/launch.rs", "ordinary.rs")
+        self.git("rm", "crates/sigs/locator.rs")
+        self.git("commit", "-qm", "rename and remove")
+        source = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "main")
+        candidate, conflicts = sync.prepare_merge(base, source)
+        self.assertFalse(conflicts)
+        self.assertEqual(sync.review_paths(base, source, candidate), [
+            "crates/inject/launch.rs", "crates/sigs/locator.rs",
+        ])
+
     def test_no_force_promotion_and_changed_base_rejected(self):
         remote = Path(self.tmp.name) / "remote.git"
         self.git("init", "--bare", "-q", str(remote))
