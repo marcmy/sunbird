@@ -1,12 +1,12 @@
 diff --git a/message-logger/src/history.rs b/message-logger/src/history.rs
-index 212e163..97117fe 100644
+index 212e163..8aa080d 100644
 --- a/message-logger/src/history.rs
 +++ b/message-logger/src/history.rs
 @@ -11,11 +11,66 @@ use sunbird::plugin::{
  };
  
  use super::*;
-+use super::history_queue::{Journal, Kind, Retry};
++use super::history_queue::{AsyncStamp, Journal, Kind, Retry};
  
  const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS history (
     account TEXT NOT NULL, id TEXT NOT NULL, channel TEXT, at INTEGER NOT NULL,
@@ -262,7 +262,7 @@ index 212e163..97117fe 100644
  fn queue(change: impl FnOnce(&mut Pending)) {
     PENDING.with_borrow_mut(|pending| {
        change(pending);
-@@ -160,41 +286,73 @@ fn queue(change: impl FnOnce(&mut Pending)) {
+@@ -160,41 +286,80 @@ fn queue(change: impl FnOnce(&mut Pending)) {
  }
  
  pub(super) fn changed(id: u64) {
@@ -293,7 +293,10 @@ index 212e163..97117fe 100644
  }
  
 +pub(super) fn forget(id: u64) -> bool {
-+   if !ENABLED.get() { return true; }
++   if !ENABLED.get() {
++      PENDING.with_borrow_mut(|p| p.generation = p.generation.wrapping_add(1));
++      return true;
++   }
 +   let Some(account) = STATE.with_borrow(|s| s.account) else {
 +      toast("No active account; saved history was not cleared");
 +      return false;
@@ -325,6 +328,10 @@ index 212e163..97117fe 100644
 -      for id in pending.dirty.drain() {
 +      let ids = std::mem::take(&mut pending.dirty);
 +      for id in ids {
++         if pending.paused() {
++            pending.dirty.insert(id);
++            continue;
++         }
           if let Some(entry) = state.seen.get(&id).filter(|entry| {
              has_history(entry)
                 && last_at(entry) >= oldest
@@ -344,7 +351,7 @@ index 212e163..97117fe 100644
           }
        }
     });
-@@ -203,51 +361,64 @@ fn collect(pending: &mut Pending) {
+@@ -203,51 +368,65 @@ fn collect(pending: &mut Pending) {
  pub(super) fn switch_account() {
     PENDING.with_borrow_mut(|pending| {
        collect(pending);
@@ -393,6 +400,7 @@ index 212e163..97117fe 100644
 -      });
 +pub(super) fn clear_chat(channel: u64) -> bool {
 +   if !ENABLED.get() {
++      PENDING.with_borrow_mut(|p| p.generation = p.generation.wrapping_add(1));
 +      return true;
     }
 +   let Some(account) = STATE.with_borrow(|s| s.account) else {
@@ -431,77 +439,180 @@ index 212e163..97117fe 100644
              )
           });
        });
-@@ -260,11 +431,7 @@ pub(super) fn prune() {
-    let oldest = cutoff(&Options::load());
+@@ -256,19 +435,42 @@ pub(super) fn enabled(on: bool) {
+    }
+ }
+ 
+-pub(super) fn prune() {
+-   let oldest = cutoff(&Options::load());
++pub(super) fn prune(options: &Options) {
++   let oldest = cutoff(options);
     if ENABLED.get() && oldest > 0 {
++      // Forget existing expired memory even when the journal is unavailable.
++      // A later relaxed policy must not save an already-pruned capture.
++      let ids = STATE.with_borrow(|state| state.history_ids(|entry| last_at(entry) < oldest));
        queue(|pending| {
 -         pending
 -            .commands
 -            .push(statement("DELETE FROM history WHERE at < ?", vec![number(
 -               oldest,
 -            )]));
++         pending.generation = pending.generation.wrapping_add(1);
++         for id in &ids {
++            pending.dirty.remove(id);
++            pending.reads.remove(id);
++         }
 +         pending.append(Kind::Age(oldest), prune_before(oldest));
        });
++      for id in ids {
++         super::forget(id);
++         STATE.with_borrow_mut(|state| { state.checked.insert(id); });
++      }
     }
  }
-@@ -322,14 +489,17 @@ fn restore(id: u64, mut row: Entry, options: &Options) -> bool {
-    })
+ 
++// Every async continuation that can restore history captures this stamp before
++// awaiting. Read the actual host identity again; READY may not have run yet.
++pub(super) fn stamp() -> Option<AsyncStamp> {
++   let account = current_user()?;
++   if STATE.with_borrow(|s| s.account) != Some(account) { return None; }
++   Some(AsyncStamp::new(account, PENDING.with_borrow(|p| p.generation)))
++}
++
++pub(super) fn still_current(stamp: AsyncStamp) -> bool {
++   let actual = current_user();
++   bind(actual);
++   stamp.matches(actual, STATE.with_borrow(|s| s.account),
++      PENDING.with_borrow(|p| p.generation))
++}
++
+ fn restore(id: u64, mut row: Entry, options: &Options) -> bool {
+    if last_at(&row) < cutoff(options) || row.changes.iter().any(|c| c.at == 0) {
+       return false;
+@@ -292,7 +494,8 @@ fn restore(id: u64, mut row: Entry, options: &Options) -> bool {
+             && row.author.is_some()
+       })
+    });
+-   STATE.with_borrow_mut(|state| {
++   let mut dirty = false;
++   let restored = STATE.with_borrow_mut(|state| {
+       if state.checked.contains(&id) || excluded_entry(options, &row, state.account) {
+          return false;
+       }
+@@ -304,7 +507,7 @@ fn restore(id: u64, mut row: Entry, options: &Options) -> bool {
+                removed: false,
+                at:      now(),
+             });
+-            changed(id);
++            dirty = true;
+          }
+          row.content = std::mem::take(&mut entry.content);
+          row.attachments = std::mem::take(&mut entry.attachments);
+@@ -319,71 +522,108 @@ fn restore(id: u64, mut row: Entry, options: &Options) -> bool {
+       *entry = row;
+       state.checked.insert(id);
+       true
+-   })
++   });
++   if dirty { changed(id); }
++   restored
  }
  
 -async fn read(account: u64, sql: String, args: Vec<Value>) -> Result<(), String> {
-+async fn read(account: u64, sql: String, args: Vec<Value>, internal: bool) -> Result<bool, String> {
+-   let generation = PENDING.with_borrow(|p| p.generation);
++// One row per query: the host permits 4 MiB rows, but only 8 MiB
++// total result (including overhead). Two maximum-size rows cannot fit.
++// Outer None means invalidated/blocked; inner None means exhausted.
++async fn read(account: u64, sql: String, args: Vec<Value>, internal: bool) -> Result<Option<Option<u64>>, String> {
 +   if !ENABLED.get() || !PENDING.with_borrow(|p| p.can_read(internal)) {
-+      return Ok(false);
++      return Ok(None);
 +   }
-    let generation = PENDING.with_borrow(|p| p.generation);
++   let Some(stamp) = stamp() else { return Ok(None); };
++   if !stamp.matches(Some(account), STATE.with_borrow(|s| s.account), PENDING.with_borrow(|p| p.generation)) {
++      return Ok(None);
++   }
     let found = database::query(sql, args).await?;
-    if !ENABLED.get()
+-   if !ENABLED.get()
 -      || PENDING.with_borrow(|p| p.generation != generation)
-+      || PENDING.with_borrow(|p| p.generation != generation || !p.can_read(internal))
-       || STATE.with_borrow(|s| s.account != Some(account))
+-      || STATE.with_borrow(|s| s.account != Some(account))
++   if !still_current(stamp) || !ENABLED.get()
++      || !PENDING.with_borrow(|p| p.can_read(internal))
     {
 -      return Ok(());
-+      return Ok(false);
++      return Ok(None);
     }
     let options = Options::load();
-    let mut changed = false;
-@@ -344,7 +514,7 @@ async fn read(account: u64, sql: String, args: Vec<Value>) -> Result<(), String>
-    if changed {
-       redraw(None);
-    }
--   Ok(())
-+   Ok(true)
- }
- 
- pub(super) async fn load_one(id: u64) {
-@@ -352,8 +522,8 @@ pub(super) async fn load_one(id: u64) {
-       && let Some(account) = STATE.with_borrow(|s| s.account.filter(|_| !s.checked.contains(&id)))
-    {
-       let sql = "SELECT id,entry FROM history WHERE account=? AND id=?";
--      if let Err(err) = read(account, sql.into(), vec![key(account), key(id)]).await {
--         write(Level::Warn, &format!("loading edits: {err}"));
-+      if read(account, sql.into(), vec![key(account), key(id)], false).await.is_err() {
-+         write(Level::Warn, "loading saved edits failed");
+-   let mut changed = false;
++   let mut last = None;
+    for cells in found.rows {
+       if let [Value::Text(id), Value::Text(text)] = cells.as_slice()
+          && let Ok(id) = id.parse()
+-         && let Some(row) = Entry::parse(text)
+       {
+-         changed |= restore(id, row, &options);
++         last = Some(id);
++         if let Some(row) = Entry::parse(text) && restore(id, row, &options) {
++            redraw(None);
++         }
        }
     }
+-   if changed {
+-      redraw(None);
+-   }
+-   Ok(())
++   Ok(Some(last))
  }
-@@ -364,26 +534,31 @@ pub(super) async fn deleted(channel: u64, low: Option<u64>, high: Option<u64>) {
+ 
++const ONE: &str = "SELECT id,entry FROM history WHERE account=? AND id=?";
++const DELETED_PAGE: &str = "SELECT id,entry FROM history WHERE account=? AND channel=? AND deleted=1
++                 AND id>? AND id<? ORDER BY id DESC LIMIT 1";
++
+ pub(super) async fn load_one(id: u64) {
+    if ENABLED.get()
+       && let Some(account) = STATE.with_borrow(|s| s.account.filter(|_| !s.checked.contains(&id)))
++      && read(account, ONE.into(), vec![key(account), key(id)], false).await.is_err()
     {
-       let sql = "SELECT id,entry FROM history WHERE account=? AND channel=? AND deleted=1
-                  AND id>? AND id<? ORDER BY id DESC LIMIT 100";
+-      let sql = "SELECT id,entry FROM history WHERE account=? AND id=?";
+-      if let Err(err) = read(account, sql.into(), vec![key(account), key(id)]).await {
+-         write(Level::Warn, &format!("loading edits: {err}"));
+-      }
++      write(Level::Warn, "loading saved edits failed");
+    }
+ }
+ 
+ pub(super) async fn deleted(channel: u64, low: Option<u64>, high: Option<u64>) {
+-   if ENABLED.get()
+-      && let Some(account) = STATE.with_borrow(|s| s.account)
+-   {
+-      let sql = "SELECT id,entry FROM history WHERE account=? AND channel=? AND deleted=1
+-                 AND id>? AND id<? ORDER BY id DESC LIMIT 100";
 -      if let Err(err) = read(account, sql.into(), vec![
-+      if read(account, sql.into(), vec![
-          key(account),
-          key(channel),
-          key(low.unwrap_or(0)),
-          key(high.unwrap_or(u64::MAX)),
+-         key(account),
+-         key(channel),
+-         key(low.unwrap_or(0)),
+-         key(high.unwrap_or(u64::MAX)),
 -      ])
 -      .await
-+      ], false)
-+      .await.is_err()
-       {
+-      {
 -         write(Level::Warn, &format!("loading deleted messages: {err}"));
-+         write(Level::Warn, "loading saved deleted messages failed");
++   if !ENABLED.get() { return; }
++   let Some(account) = STATE.with_borrow(|s| s.account) else { return; };
++   let Some(stamp) = stamp() else { return; };
++   let low = low.unwrap_or(0);
++   let mut high = high.unwrap_or(u64::MAX);
++   // Keyset pages retain the existing 100-row maximum without constructing
++   // an oversized result; cancel the whole traversal on clear or switch.
++   for _ in 0..100 {
++      if !still_current(stamp) { break; }
++      match read(account, DELETED_PAGE.into(), vec![
++         key(account), key(channel), key(low), key(high),
++      ], false).await {
++         Ok(Some(Some(id))) if id > low && id < high => high = id,
++         Ok(_) => break,
++         Err(_) => {
++            write(Level::Warn, "loading saved deleted messages failed");
++            break;
++         },
        }
     }
  }
@@ -511,20 +622,45 @@ index 212e163..97117fe 100644
 -      let batch = PENDING.with_borrow_mut(|p| std::mem::take(&mut p.commands));
 -      if !batch.is_empty() {
 -         database::transaction(batch).await?;
-+      let batch = PENDING.with_borrow(|p| p.journal.begin());
++      let batch = PENDING.with_borrow(|p| p.journal.begin_with_limit(if p.retry.failed() { 1 } else { 16 }));
 +      if let Some((ticket, groups)) = batch {
 +         // Keep originals in the journal until the host reports SQLite commit.
 +         database::transaction(groups.into_iter().flatten().collect()).await?;
 +         PENDING.with_borrow_mut(|p| p.journal.commit(ticket));
           continue;
        }
++      // A rejected implicit deletion is not a user action that can be
++      // repeated from a menu. A rejected age cutoff likewise must survive
++      // a later relaxed setting. Retry both when capacity is available.
++      // Explicit rejected clears remain fail-closed until user retries.
++      let recovered = PENDING.with_borrow_mut(|p| {
++         match p.rejected.iter().copied()
++            .find(|kind| matches!(kind, Kind::Message(..) | Kind::Age(..))) {
++            Some(Kind::Message(account, id)) => p.append(Kind::Message(account, id), vec![statement(
++               "DELETE FROM history WHERE account=? AND id=?",
++               vec![key(account), key(id)],
++            )]),
++            Some(Kind::Age(oldest)) => p.append(Kind::Age(oldest), prune_before(oldest)),
++            _ => false,
++         }
++      });
++      if recovered { continue; }
 +      if PENDING.with_borrow(|p| p.paused()) {
 +         break;
 +      }
++      bind(current_user());
        let Some(account) = STATE.with_borrow(|s| s.account) else {
           break;
        };
-@@ -401,7 +576,7 @@ async fn drain() -> Result<(), String> {
+@@ -394,23 +634,28 @@ async fn drain() -> Result<(), String> {
+                .union(&p.reads)
+                .filter(|id| !s.checked.contains(id))
+                .copied()
+-               .take(16)
++               .take(1)
+                .collect::<Vec<_>>()
+          });
+          (p.generation, ids)
        });
        if ids.is_empty() {
           PENDING.with_borrow_mut(collect);
@@ -533,18 +669,26 @@ index 212e163..97117fe 100644
              break;
           }
           continue;
-@@ -410,8 +585,8 @@ async fn drain() -> Result<(), String> {
-       let sql = format!("SELECT id,entry FROM history WHERE account=? AND id IN ({marks})");
-       let mut args = vec![key(account)];
-       args.extend(ids.iter().copied().map(key));
+       }
+-      let marks = vec!["?"; ids.len()].join(",");
+-      let sql = format!("SELECT id,entry FROM history WHERE account=? AND id IN ({marks})");
+-      let mut args = vec![key(account)];
+-      args.extend(ids.iter().copied().map(key));
 -      read(account, sql, args).await?;
--      if PENDING.with_borrow(|p| generation == p.generation) {
-+      let read = read(account, sql, args, true).await?;
-+      if read && PENDING.with_borrow(|p| generation == p.generation) {
++      let read = read(account, ONE.into(), vec![key(account), key(ids[0])], true).await?;
++      if read.is_none() {
++         // A switch/clear can enqueue privacy work while awaiting. Revisit
++         // the journal first; if the host account has not stabilized, stop.
++         if PENDING.with_borrow(|p| p.journal.is_empty()) {
++            bind(current_user());
++            if STATE.with_borrow(|s| s.account).is_none() || PENDING.with_borrow(|p| p.paused()) { break; }
++         }
++         continue;
++      }
+       if PENDING.with_borrow(|p| generation == p.generation) {
           STATE.with_borrow_mut(|state| {
              if state.checked.len() >= LIMIT {
-                state.checked.retain(|id| state.seen.contains_key(id));
-@@ -424,9 +599,21 @@ async fn drain() -> Result<(), String> {
+@@ -424,9 +669,21 @@ async fn drain() -> Result<(), String> {
  }
  
  pub(super) async fn flush() {
@@ -572,10 +716,10 @@ index 212e163..97117fe 100644
  }
 diff --git a/message-logger/src/history_queue.rs b/message-logger/src/history_queue.rs
 new file mode 100644
-index 0000000..1a40c03
+index 0000000..491b7cb
 --- /dev/null
 +++ b/message-logger/src/history_queue.rs
-@@ -0,0 +1,180 @@
+@@ -0,0 +1,214 @@
 +//! SPDX-License-Identifier: EUPL-1.2
 +//! Retention journal: keep accepted operations until the atomic transaction commits.
 +
@@ -651,8 +795,12 @@ index 0000000..1a40c03
 +
 +   /// The originals stay in memory while SQL runs. Failure changes nothing.
 +   /// Each group must remain atomic, including legacy tombstones.
++   #[cfg(test)]
 +   pub(crate) fn begin(&self) -> Option<(Ticket, Vec<T>)> {
-+      let values = self.jobs.iter().take(BATCH).map(|job| job.value.clone()).collect::<Vec<_>>();
++      self.begin_with_limit(BATCH)
++   }
++   pub(crate) fn begin_with_limit(&self, limit: usize) -> Option<(Ticket, Vec<T>)> {
++      let values = self.jobs.iter().take(limit.min(BATCH)).map(|job| job.value.clone()).collect::<Vec<_>>();
 +      (!values.is_empty()).then(|| (Ticket { epoch: self.epoch, count: values.len() }, values))
 +   }
 +
@@ -664,6 +812,16 @@ index 0000000..1a40c03
 +            }
 +         }
 +      }
++   }
++}
++
++/// Account and clear-generation captured before asynchronous work.
++#[derive(Clone, Copy)]
++pub(crate) struct AsyncStamp { account: u64, generation: u64 }
++impl AsyncStamp {
++   pub(crate) fn new(account: u64, generation: u64) -> Self { Self { account, generation } }
++   pub(crate) fn matches(self, actual: Option<u64>, cached: Option<u64>, generation: u64) -> bool {
++      actual == Some(self.account) && cached == actual && generation == self.generation
 +   }
 +}
 +
@@ -682,6 +840,26 @@ index 0000000..1a40c03
 +#[cfg(test)]
 +mod tests {
 +   use super::*;
++   #[test]
++   fn callback_stamp_rejects_logout_switch_before_ready_and_policy_change() {
++      let stamp = AsyncStamp::new(1, 7);
++      assert!(stamp.matches(Some(1), Some(1), 7));
++      assert!(!stamp.matches(Some(2), Some(1), 7));
++      assert!(!stamp.matches(None, Some(1), 7));
++      assert!(!stamp.matches(Some(1), Some(1), 8));
++      assert!(!stamp.matches(Some(1), Some(2), 7));
++   }
++   #[test]
++   fn retry_one_atomic_group_never_skips_failed_optional_or_deletion() {
++      let mut q = Journal::default();
++      q.push(Kind::Write, "optional", 1);
++      q.push(Kind::Chat(1, 2), "atomic deletion", 1);
++      assert_eq!(q.begin().unwrap().1, ["optional", "atomic deletion"]);
++      let (ticket, values) = q.begin_with_limit(1).unwrap();
++      assert_eq!(values, ["optional"]);
++      q.commit(ticket);
++      assert_eq!(q.begin_with_limit(1).unwrap().1, ["atomic deletion"]);
++   }
 +   #[test]
 +   fn failed_batch_is_retried_before_new_work_and_preserves_deletes() {
 +      let mut q = Journal::default();
@@ -757,7 +935,7 @@ index 0000000..1a40c03
 +   }
 +}
 diff --git a/message-logger/src/lib.rs b/message-logger/src/lib.rs
-index 08795a4..fd0f4ca 100644
+index 08795a4..2544dce 100644
 --- a/message-logger/src/lib.rs
 +++ b/message-logger/src/lib.rs
 @@ -1,6 +1,7 @@
@@ -768,7 +946,86 @@ index 08795a4..fd0f4ca 100644
  
  use std::{
     cell::{
-@@ -1319,8 +1320,10 @@ fn forget(id: u64) -> Forgotten {
+@@ -393,6 +394,12 @@ struct State {
+ }
+ 
+ impl State {
++   /// Retention decisions operate on all captured history, not the display filter.
++   fn history_ids(&self, include: impl Fn(&Entry) -> bool) -> Vec<u64> {
++      self.seen.iter().filter(|(_, entry)| has_history(entry) && include(entry))
++         .map(|(&id, _)| id).collect()
++   }
++
+    fn slot(&mut self, id: u64) -> &mut Entry {
+       if !self.seen.contains_key(&id) && self.seen.len() >= LIMIT {
+          self.evict();
+@@ -732,22 +739,19 @@ fn cutoff(options: &Options) -> u64 {
+ }
+ 
+ fn bind(id: Option<u64>) {
+-   let Some(id) = id else { return };
+    let old = STATE.with_borrow(|state| state.account);
+-   if old == Some(id) {
++   if old == id {
+       return;
+    }
+-   if old.is_some() {
+-      history::switch_account();
+-      STATE.set(State::new());
+-      PLAIN.with_borrow_mut(HashSet::clear);
+-      PLACEHOLDERS.with_borrow_mut(HashSet::clear);
+-      DMS.with_borrow_mut(HashMap::clear);
+-      NAMES.set(Names::default());
+-      FOLD.take();
+-      DIALOG.take();
+-   }
+-   STATE.with_borrow_mut(|state| state.account = Some(id));
++   history::switch_account();
++   STATE.set(State::new());
++   PLAIN.with_borrow_mut(HashSet::clear);
++   PLACEHOLDERS.with_borrow_mut(HashSet::clear);
++   DMS.with_borrow_mut(HashMap::clear);
++   NAMES.set(Names::default());
++   FOLD.take();
++   DIALOG.take();
++   STATE.with_borrow_mut(|state| state.account = id);
+ }
+ 
+ fn read_account() {
+@@ -1124,6 +1128,7 @@ fn entry_from_json(id: u64, text: &str) -> Option<Entry> {
+ /// Gives message `id` the copy Phoenix's store holds when this plugin has
+ /// none. Returns whether it has one now.
+ async fn fill(id: u64, channel: Option<u64>) -> bool {
++   let Some(stamp) = history::stamp() else { return false; };
+    if STATE.with_borrow(|state| {
+       state
+          .seen
+@@ -1135,6 +1140,7 @@ async fn fill(id: u64, channel: Option<u64>) -> bool {
+    let Some(found) = cached(id, channel).await else {
+       return false;
+    };
++   if !history::still_current(stamp) { return false; }
+    STATE.with_borrow_mut(|state| {
+       let entry = state.slot(id);
+       if entry.message.is_some() {
+@@ -1154,6 +1160,8 @@ async fn fill(id: u64, channel: Option<u64>) -> bool {
+ /// Reads a message deleted before this plugin saw it from Phoenix's store,
+ /// then keeps it or lets the delete through as the ignore settings say.
+ async fn fill_deleted(id: u64) {
++   read_account();
++   let Some(stamp) = history::stamp() else { return; };
+    let Some(channel) = STATE.with_borrow(|state| {
+       state
+          .seen
+@@ -1164,6 +1172,7 @@ async fn fill_deleted(id: u64) {
+       return;
+    };
+    let filled = fill(id, channel).await;
++   if !history::still_current(stamp) { return; }
+    let options = Options::load();
+    let kept = STATE.with_borrow(|state| {
+       state.seen.get(&id).is_some_and(|entry| {
+@@ -1319,8 +1328,10 @@ fn forget(id: u64) -> Forgotten {
  }
  
  fn remove(id: u64) {
@@ -781,18 +1038,234 @@ index 08795a4..fd0f4ca 100644
     }
  }
  
-@@ -2214,11 +2217,12 @@ impl Plugin for MessageLogger {
+@@ -1410,7 +1421,9 @@ async fn deleted_in(
+       low = oldest;
+       high = newest;
+    }
++   let Some(stamp) = history::stamp() else { return Vec::new(); };
+    history::deleted(channel_id, low, high).await;
++   if !history::still_current(stamp) { return Vec::new(); }
+    let shown = page
+       .iter()
+       .filter_map(|message| message.get("id").and_then(|id| id.unsigned()))
+@@ -1566,6 +1579,7 @@ impl Plugin for MessageLogger {
+    fn rewrite(tag: Hook, payload: &Payload) -> exports::sunbird::plugin::rewrite_handler::Verdict {
+       use exports::sunbird::plugin::rewrite_handler::Verdict;
+       read_account();
++      if history::stamp().is_none() { return Verdict::Keep; }
+       match tag {
+          Hook::Create => {
+             let Some(message) = payload.message() else {
+@@ -1947,6 +1961,7 @@ impl Plugin for MessageLogger {
+       body: &Body,
+    ) -> Option<Response> {
+       read_account();
++      let stamp = history::stamp()?;
+       match tag {
+          Hook::MessagesGet => {
+             if !(200..300).contains(&status) {
+@@ -1999,6 +2014,7 @@ impl Plugin for MessageLogger {
+                   .and_then(|text| text.parse::<u64>().ok())
+             })?;
+             let kept = deleted_in(channel_id, &page, &query_pairs(&request)).await;
++            if !history::still_current(stamp) { return None; }
+             if kept.is_empty() && !hidden {
+                return None;
+             }
+@@ -2042,7 +2058,9 @@ impl Plugin for MessageLogger {
+             });
+             // Phoenix has not read this answer yet, so its store still holds
+             // a message it drew from there.
+-            if !fill(message_id, Some(channel_id)).await {
++            let filled = fill(message_id, Some(channel_id)).await;
++            if !history::still_current(stamp) { return None; }
++            if !filled {
+                if kept {
+                   fill_deleted(message_id).await;
+                }
+@@ -2053,10 +2071,8 @@ impl Plugin for MessageLogger {
+                return None;
+             }
+             let guild = if message.guild.is_none() && !options.ignore_guilds.trim().is_empty() {
+-               let account = STATE.with_borrow(|state| state.account);
+                let guild = channel_guild(channel_id).await?;
+-               read_account();
+-               if !STATE.with_borrow(|state| state.account == account) {
++               if !history::still_current(stamp) {
+                   return None;
+                }
+                guild
+@@ -2090,7 +2106,7 @@ impl Plugin for MessageLogger {
+       }
+       if tag == Hook::Prune {
+          sleep(3_600_000).await;
+-         history::prune();
++         history::prune(&Options::load());
+          defer(Hook::Prune.into(), 0);
+          return;
+       }
+@@ -2109,7 +2125,10 @@ impl Plugin for MessageLogger {
+       if !matches!(tag, Hook::Restore) {
+          return;
+       }
++      read_account();
++      let Some(stamp) = history::stamp() else { return; };
+       sleep(RESTORE_DELAY_MS).await;
++      if !history::still_current(stamp) { return; }
+       let options = Options::load();
+       if !options.keep_deleted {
+          return;
+@@ -2132,9 +2151,10 @@ impl Plugin for MessageLogger {
+    }
+ 
+    async fn setting_changed(key: OptionsKey, settings: Options) {
++      read_account();
+       match key {
+          OptionsKey::KeepAcrossRestarts => history::enabled(settings.keep_across_restarts),
+-         OptionsKey::DaysToKeep => history::prune(),
++         OptionsKey::DaysToKeep => history::prune(&settings),
+          OptionsKey::CollapseDeleted => refold(),
+          OptionsKey::DeleteStyle
+          | OptionsKey::KeepEdits
+@@ -2149,6 +2169,7 @@ impl Plugin for MessageLogger {
+    }
+ 
+    async fn setting_pressed(key: String) {
++      read_account();
+       if key == "clearSaved" {
+          clear_saved();
+       }
+@@ -2174,6 +2195,8 @@ impl Plugin for MessageLogger {
+    }
+ 
+    async fn message_action(tag: Hook, _child: Option<u32>, message: &Message) {
++      read_account();
++      if history::stamp().is_none() { return; }
+       let Some(id) = message.id() else {
+          return;
+       };
+@@ -2193,11 +2216,14 @@ impl Plugin for MessageLogger {
+ 
+    async fn edited_clicked(_tag: Hook, message: u64) {
+       read_account();
++      let Some(stamp) = history::stamp() else { return; };
+       history::load_one(message).await;
+-      show_history(message);
++      if history::still_current(stamp) { show_history(message); }
+    }
+ 
+    async fn ui_event(tag: Hook, event: exports::sunbird::plugin::ui_handler::Event, _place: Place) {
++      read_account();
++      if history::stamp().is_none() { return; }
+       use exports::sunbird::plugin::ui_handler::Event as UiEvent;
+       match (tag, event) {
+          (Hook::HistoryTabs, UiEvent::Input(at)) => pick_version(&at),
+@@ -2207,6 +2233,7 @@ impl Plugin for MessageLogger {
+    }
+ 
+    fn menu_action_visible(tag: Hook, target: MenuTarget, id: u64) -> bool {
++      read_account();
+       tag == Hook::ClearChat && !logged_in(chat_of(target, id)).is_empty()
+    }
+ 
+@@ -2214,15 +2241,23 @@ impl Plugin for MessageLogger {
        if tag != Hook::ClearChat {
           return;
        }
 -      if let Some(channel) = chat_of(target, id) {
+-         for id in logged_in(Some(channel)) {
+-            forget(id);
+-         }
+-         history::clear_chat(channel);
++      read_account();
 +      if let Some(channel) = chat_of(target, id)
 +         && history::clear_chat(channel)
 +      {
-          for id in logged_in(Some(channel)) {
-             forget(id);
-          }
--         history::clear_chat(channel);
++         clear_chat_memory(channel);
        }
     }
  }
+ 
++fn clear_chat_memory(channel: u64) {
++   let ids = STATE.with_borrow(|state| state.history_ids(|entry| entry.channel == Some(channel)));
++   for id in ids {
++      forget(id);
++      STATE.with_borrow_mut(|state| { state.checked.insert(id); });
++   }
++}
++
+ /// The chat a channel or person menu is on: the channel, or the person's DM.
+ fn chat_of(target: MenuTarget, id: u64) -> Option<u64> {
+    match target {
+@@ -2237,19 +2272,7 @@ fn logged_in(chat: Option<u64>) -> Vec<u64> {
+    let Some(chat) = chat else {
+       return Vec::new();
+    };
+-   let options = Options::load();
+-   STATE.with_borrow(|state| {
+-      state
+-         .seen
+-         .iter()
+-         .filter(|(_, entry)| {
+-            entry.channel == Some(chat)
+-               && has_history(entry)
+-               && !excluded_entry(&options, entry, state.account)
+-         })
+-         .map(|(id, _)| *id)
+-         .collect()
+-   })
++   STATE.with_borrow(|state| state.history_ids(|entry| entry.channel == Some(chat)))
+ }
+ 
+ /// Reads each person's DM channel from Discord's cache.
+@@ -2263,6 +2286,8 @@ fn learn_dm(channel: Option<u64>, guild: Option<u64>) {
+ }
+ 
+ async fn learn_dms() {
++   read_account();
++   let Some(stamp) = history::stamp() else { return; };
+    const DMS_SQL: &str = "SELECT json_extract(CAST(v AS TEXT), '$.id'), json_extract(CAST(v AS \
+                           TEXT), '$.recipient_ids') FROM channels WHERE json_extract(CAST(v AS \
+                           TEXT), '$.type') = 1";
+@@ -2281,7 +2306,7 @@ async fn learn_dms() {
+          Some((user, channel))
+       })
+       .collect::<HashMap<u64, u64>>();
+-   DMS.set(found);
++   if history::still_current(stamp) { DMS.set(found); }
+ }
+ 
+ fn history_mentions(entry: &Entry) -> HashSet<markup::Mention> {
+@@ -2343,6 +2368,8 @@ const CHANNEL_REQUESTS: usize = 3;
+ /// Looks up the names the edit history of message `id` mentions in Phoenix's
+ /// cache, then draws it again.
+ async fn resolve_names(id: u64) {
++   read_account();
++   let Some(stamp) = history::stamp() else { return; };
+    let Some((guild, channel, mentions, snapshot)) = STATE.with_borrow(|state| {
+       let entry = state.seen.get(&id)?;
+       Some((
+@@ -2359,6 +2386,7 @@ async fn resolve_names(id: u64) {
+       (Some(guild), _) => Some(guild),
+       (None, Some(channel)) => {
+          let guild = channel_guild(channel).await.flatten();
++         if !history::still_current(stamp) { return; }
+          STATE.with_borrow_mut(|state| {
+             if let Some(entry) = state.seen.get_mut(&id) {
+                entry.guild = entry.guild.or(guild);
+@@ -2462,6 +2490,7 @@ async fn resolve_names(id: u64) {
+       let name = match cached {
+          Some(name) => Some(name),
+          None if requests < CHANNEL_REQUESTS => {
++            if !history::still_current(stamp) { return; }
+             requests += 1;
+             sunbird::plugin::discord::get(format!("/channels/{channel}"))
+                .await
+@@ -2477,6 +2506,7 @@ async fn resolve_names(id: u64) {
+          found.channels.insert(channel, name);
+       }
+    }
++   if !history::still_current(stamp) { return; }
+    NAMES.with_borrow_mut(|names| {
+       if names.len() + found.len() > NAMES_LIMIT {
+          *names = Names::default();
