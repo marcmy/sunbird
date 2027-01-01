@@ -2039,6 +2039,12 @@ impl App {
       RECORDER.looks()
    }
 
+   /// Whether the plugin has a page open.
+   #[must_use]
+   pub fn has_page(&self) -> bool {
+      RECORDER.page().is_some()
+   }
+
    /// The page the plugin has open.
    ///
    /// # Panics
@@ -3265,6 +3271,12 @@ impl UserAction<'_> {
       &self.label
    }
 
+   /// Where the plugin put this row, as [`Action::place`].
+   #[must_use]
+   pub fn place(&self) -> Option<Placement> {
+      RECORDER.action_place(self.id)
+   }
+
    /// Whether the row shows in the menu on `user`.
    ///
    /// # Panics
@@ -3356,6 +3368,12 @@ impl ChannelAction<'_> {
    #[must_use]
    pub fn label(&self) -> &str {
       &self.label
+   }
+
+   /// Where the plugin put this row, as [`Action::place`].
+   #[must_use]
+   pub fn place(&self) -> Option<Placement> {
+      RECORDER.action_place(self.id)
    }
 
    /// Whether the row shows in the menu on `channel`.
