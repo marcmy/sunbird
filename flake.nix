@@ -111,6 +111,7 @@
                 targets.wasm32-unknown-unknown.latest.rust-std
               ])
               pkgs.binaryen
+              pkgs.esbuild
               pkgs.llvmPackages.clang
             ];
             LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
