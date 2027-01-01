@@ -18,6 +18,8 @@ const root = fileURLToPath(new URL('../../', import.meta.url));
 const esbuild = process.env.ESBUILD ?? 'esbuild';
 const args = process.argv.slice(2);
 const dev = args[0] === '--out';
+// Windows-only releases still need the updater metadata, without an Android loader.
+const windowsOnly = args[0] === '--windows-only';
 const out = dev ? `${args[1]}/` : fileURLToPath(new URL('../plugins/', import.meta.url));
 const only = dev ? args.slice(2) : [];
 interface Listed {
@@ -75,12 +77,13 @@ const discordLoaders = (): Record<string, DiscordLoader> => {
     const crcs: Record<string, number> = {};
     for (const name of readdirSync(dir).sort()) {
       const platform = name.match(/^(?:lib)?phoenix-((?:linux|macos|windows)-[\w]+)\.(?:so|dylib|dll)$/)?.[1];
-      if (platform === undefined || tested(platform, build)) continue;
+      if (platform === undefined || (windowsOnly && platform !== 'windows-x86_64') || tested(platform, build)) continue;
       const crc = crc32(readFileSync(`${dir}${name}`));
       if (site.loader_crcs?.[name] !== crc) throw new Error(`${dir}${name} is not the loader ${release} shipped`);
       crcs[platform] = crc;
     }
     if (Object.keys(crcs).length === 0) {
+      if (windowsOnly) continue;
       throw new Error(`discord.json loaders: ${build} is pinned everywhere ${release} has a loader, so this release runs on it`);
     }
     map[build] = { release, version: site.loader, crcs };
@@ -140,7 +143,7 @@ const packPlugins = (): string => {
 
   const pack = process.env.PLUGIN_PACK
     ? [process.env.PLUGIN_PACK]
-    : ['cargo', 'run', '--quiet', '--release', '--manifest-path', `${root}Cargo.toml`, '-p', 'plugin-pack', '--'];
+    : ['cargo', 'run', '--quiet', '--release', ...(process.env.SUNBIRD_PACK_LOCKED ? ['--locked'] : []), '--manifest-path', `${root}Cargo.toml`, '-p', 'plugin-pack', '--'];
   // Dev bundles keep panic messages and function names.
   const r = spawnSync(pack[0], [...pack.slice(1), ...(dev ? ['--dev'] : []), ...crates.map((name) => `${root}plugins/${name}`), '--out', out],
     { stdio: ['ignore', 'pipe', 'inherit'], encoding: 'utf8' });
@@ -169,10 +172,13 @@ if (dev) process.exit(0);
 writeFileSync(`${out}index.json`, JSON.stringify(index, null, 2) + '\n');
 // crates/runtime/src/update.rs marks the version as `phoenix-version:<version>;`. An older loader has none: `0`
 // is older than every build, so nobody is told to update to it.
-// Without the Android loader (a desktop-only build, `scripts/dev.ps1 -Desktop`) there is no version to ship.
-const so = `${out}libphoenix-android-arm64.so`;
-if (existsSync(so)) {
-  const loader = readFileSync(so, 'latin1').match(/phoenix-version:([\w.-]+);/)?.[1] ?? '0';
+// Desktop-only development builds retain the old behavior; Windows release
+// builds explicitly take the version from the DLL they actually ship.
+const versionSource = `${out}${windowsOnly ? 'phoenix-windows-x86_64.dll' : 'libphoenix-android-arm64.so'}`;
+if (windowsOnly && !existsSync(versionSource)) throw new Error(`missing ${versionSource}`);
+if (existsSync(versionSource)) {
+  const loader = readFileSync(versionSource, 'latin1').match(/phoenix-version:([\w.-]+);/)?.[1] ?? '0';
+  if (windowsOnly && loader === '0') throw new Error(`no loader version marker in ${versionSource}`);
   // Loaders up to 0.6.0 cap downloads at 8 MiB and fetch these names, so they get the 0.5.1 release's
   // stepping stone, which fetches the full loader under its new name. They also want this version's marker.
   for (const name of ['libphoenix-arm64.so', 'libphoenix-armv7.so']) {

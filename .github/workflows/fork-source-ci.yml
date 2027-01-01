@@ -106,6 +106,7 @@ jobs:
     env:
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_DEV_DEBUG: '0'
+      SCCACHE_GHA_ENABLED: 'true'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -124,6 +125,22 @@ jobs:
           if (!(Test-Path "$llvm\clang-cl.exe")) { throw "LLVM clang-cl unavailable" }
           $llvm | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
           "LIBCLANG_PATH=$llvm" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Cache Cargo downloads (not target outputs)
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-targets: false
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # sccache supports rustc and the cc crate's native compiler invocations.
+      # Keep incremental disabled; preserve release LTO and optimization.
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: v0.16.0
+      - name: Enable compiler cache
+        shell: pwsh
+        run: |
+          "RUSTC_WRAPPER=sccache" >> $env:GITHUB_ENV
+          sccache --version
       - name: Check integrated desktop source and tests
         run: cargo check --locked --tests -p phoenix-runtime-desktop
       - name: Runtime library tests
@@ -146,3 +163,6 @@ jobs:
           }
       - name: Ensure checks did not rewrite lockfiles
         run: git diff --exit-code -- Cargo.lock plugins/Cargo.lock flake.lock frida/package-lock.json tools/update-core/Cargo.lock
+      - name: Report compiler cache statistics
+        if: always()
+        run: sccache --show-stats
