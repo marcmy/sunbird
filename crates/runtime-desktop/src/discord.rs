@@ -1349,8 +1349,13 @@ mod body_stream {
       if !result.has_stream() || !ptr::eq(result.body.vtable, (&raw const VTABLE).cast()) {
          return true;
       }
-      // SAFETY: only `wrap` pairs a body with `VTABLE`.
-      let wrapped = unsafe { &mut *result.body.data.cast::<Wrapped>() };
+      // Only `wrap` pairs this vtable with an allocation. Fail closed if
+      // the host ever hands back an invalid (null) data pointer.
+      let mut data = ptr::NonNull::new(result.body.data.cast::<Wrapped>())
+         .expect("wrapped response stream has no data");
+      // SAFETY: the vtable check identifies our live allocation, and `data`
+      // is explicitly non-null. Discord owns the unique poll of this stream.
+      let wrapped = unsafe { data.as_mut() };
       let Some(deadline) = &mut wrapped.deadline else {
          return true;
       };
@@ -1585,6 +1590,25 @@ mod body_stream {
          };
          result.metadata[1] = 200;
          result
+      }
+
+      #[test]
+      #[should_panic(expected = "wrapped response stream has no data")]
+      fn a_null_wrapped_stream_fails_before_dereference() {
+         let mut result = StreamedResult {
+            tag: 0,
+            metadata: [0; 46],
+            body_kind: StreamedResult::STREAM_BODY,
+            body: RawPinnedFuture {
+               data: ptr::null_mut(),
+               vtable: (&raw const VTABLE).cast(),
+            },
+            _tail: [0; 7],
+         };
+         let mut cx = Context::from_waker(Waker::noop());
+         // SAFETY: intentionally invalid data tests the invariant guard,
+         // before any dereference or polling.
+         let _ = unsafe { settle(&mut result, AT, (&raw mut cx).cast()) };
       }
 
       /// A body that comes in after one pending poll, answered by Free Listen
