@@ -1,0 +1,20 @@
+# Extend all stock rules. The only exceptions are exact non-secret
+# matches, under a single rule in a specific tracked path.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Public Android signing certificate SHA-256, documented as DISCORD_CERT in upstream workflow; not an API token."
+condition = "AND"
+targetRules = ["discord-api-token"]
+paths = ['^\.github/workflows/discord\.yml$']
+regexTarget = "secret"
+regexes = ['^3c39d23cf9367849a5c699395647fe0e5bfea5a1f1f40d8c717ddc70f8bfa113$']
+
+[[allowlists]]
+description = "JavaScript expression, not a string credential: frida-java-bridge v7.1.0 lib/class-factory.js _initialize isArtVm comparison, emitted by esbuild minify."
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ['^web/plugins/frida-bootstrap\.js$']
+regexTarget = "secret"
+regexes = ['^isArtVm=_api\.flavor===$']
