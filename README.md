@@ -5,7 +5,7 @@
   <img src=".github/assets/sunbird-light.svg" width="88" alt="">
 </picture>
 
-# Sunbird1
+# Sunbird
 
 A client modification and plugin platform for Discord Phoenix.
 
