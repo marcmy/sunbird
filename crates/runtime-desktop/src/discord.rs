@@ -1333,8 +1333,11 @@ mod body_stream {
       if wrapped.done {
          return end();
       }
-      // SAFETY: forwarded from Discord's poll.
-      unsafe { gather(wrapped, cx) }
+      let mut cx = ptr::NonNull::new(cx.cast::<Context<'_>>())
+         .expect("wrapped response poll has no context");
+      // SAFETY: Discord supplies a live, uniquely borrowed Context for this
+      // poll; the pointer is explicitly non-null.
+      unsafe { gather(wrapped, cx.as_mut()) }
    }
 
    /// Reads the body of `result` to its end if hooks may change its status,
@@ -1359,8 +1362,12 @@ mod body_stream {
       let Some(deadline) = &mut wrapped.deadline else {
          return true;
       };
-      // SAFETY: Discord polls this future with a live Context.
-      let waiting = deadline.pending(unsafe { &mut *cx.cast::<Context<'_>>() });
+      let mut cx = ptr::NonNull::new(cx.cast::<Context<'_>>())
+         .expect("wrapped response settlement has no context");
+      // SAFETY: Discord polls this future with a live, uniquely borrowed
+      // Context, and the pointer is explicitly non-null.
+      let cx = unsafe { cx.as_mut() };
+      let waiting = deadline.pending(cx);
       // A hook may have answered on time even if Discord polls us late.
       // After expiry poll only that answer, never the underlying stream.
       if !waiting {
@@ -1390,13 +1397,10 @@ mod body_stream {
 
    /// Discord's chunks up to the end as one, changed by the hooks, or its own
    /// pending or error item.
-   unsafe fn gather(wrapped: &mut Wrapped, cx: *mut c_void) -> Item {
+   unsafe fn gather(wrapped: &mut Wrapped, cx: &mut Context<'_>) -> Item {
       loop {
          if let Some(hooked) = &mut wrapped.hooked {
-            // SAFETY: `poll_next` gets Discord's `&mut Context`. Discord's std
-            // declares `Context` and `Waker` as ours does, so they're laid out
-            // alike.
-            let waker = unsafe { &*cx.cast::<Context<'_>>() }.waker();
+            let waker = cx.waker();
             let Some((status, body)) = hooked.poll(waker) else {
                return Item {
                   tag: PENDING,
@@ -1415,7 +1419,9 @@ mod body_stream {
             };
          }
          // SAFETY: the inner stream is polled with Discord's own context.
-         let item = unsafe { (inner_vtable(wrapped).poll_next)(wrapped.inner.data, cx) };
+         let item = unsafe {
+            (inner_vtable(wrapped).poll_next)(wrapped.inner.data, ptr::from_mut(cx).cast())
+         };
          match item.tag {
             CHUNK => take_chunk(&item, &mut wrapped.body),
             END => {
@@ -1658,8 +1664,9 @@ mod body_stream {
          });
          assert!(waited > 0, "the body was still coming");
          assert_eq!(result.metadata[1], 204);
-         // SAFETY: the settled body needs no context.
-         let body = unsafe { poll_next(result.body.data, ptr::null_mut()) };
+         let mut cx = Context::from_waker(Waker::noop());
+         // SAFETY: the settled response and its live poll context.
+         let body = unsafe { poll_next(result.body.data, (&raw mut cx).cast()) };
          assert_eq!(body.tag, END);
          // SAFETY: made above, dropped once.
          unsafe { super::drop(result.body.data) };
